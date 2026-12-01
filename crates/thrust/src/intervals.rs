@@ -411,7 +411,7 @@ where
 mod tests {
 
     use super::Interval;
-    use jiff::{Timestamp, ToSpan};
+    use jiff::{SignedDuration, Timestamp};
 
     static I1: Interval<i32> = Interval { start: 0, stop: 1 };
     static I2: Interval<i32> = Interval { start: 1, stop: 2 };
@@ -436,11 +436,14 @@ mod tests {
             start: "2024-01-20T12:00:00Z".parse().expect("error date"),
             stop: "2024-01-20T13:00:00Z".parse().expect("error date"),
         };
-        assert_eq!(i_dt.duration().compare(1.hour()).unwrap(), std::cmp::Ordering::Equal);
-        assert_eq!(
-            i_dt.shift(5.hour()).duration().compare(1.hour()).unwrap(),
-            std::cmp::Ordering::Equal
-        );
+        assert_eq!(i_dt.duration(), SignedDuration::from_hours(1));
+        let shifted = i_dt.shift(SignedDuration::from_hours(5));
+        assert_eq!(shifted.duration(), SignedDuration::from_hours(1));
+        assert_eq!(shifted.start, "2024-01-20T17:00:00Z".parse::<Timestamp>().unwrap());
+        assert_eq!(shifted.stop, "2024-01-20T18:00:00Z".parse::<Timestamp>().unwrap());
+
+        let shifted_back = shifted.shift(SignedDuration::from_hours(-5));
+        assert_eq!(shifted_back, i_dt);
     }
     #[test]
     fn intervals_consistent() {
