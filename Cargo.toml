@@ -5,7 +5,6 @@ resolver = "2"
 [workspace.package]
 license = "MIT"
 edition = "2021"
-readme = "readme.md"
 version = "0.2.3"
 authors = ["Xavier Olive <git@xoolive.org>"]
 
