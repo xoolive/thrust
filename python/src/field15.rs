@@ -134,9 +134,9 @@ impl AiracDatabase {
     #[pyo3(signature = (route, origin=None, destination=None))]
     fn enrich_route(&self, route: String, origin: Option<String>, destination: Option<String>) -> Vec<Segment> {
         let elements = Field15Parser::parse(&route);
-        let enriched =
-            self.database
-                .enrich_route_with_airports(elements, origin.as_deref(), destination.as_deref());
+        let enriched = self
+            .database
+            .enrich_route_with_airports(elements, origin.as_deref(), destination.as_deref());
         enriched.into_iter().map(Segment::from).collect()
     }
 }
