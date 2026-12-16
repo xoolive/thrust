@@ -58,6 +58,85 @@ export type Connector = { "airway": string } | "DCT" | { "SID": string } | { "ST
  */
 export type Field15Element = Point | Connector | Modifier;
 
+/**
+ * A point of an oceanic track: a named fix, or coordinates.
+ */
+export type TrackPoint = {
+/**
+ * The point as written in the message, e.g. `RESNO`, `55/20`, `52N140W`
+ */
+name: string,
+/**
+ * Latitude in degrees, for points given as coordinates
+ */
+latitude?: number,
+/**
+ * Longitude in degrees, for points given as coordinates
+ */
+longitude?: number, };
+
+/**
+ * An oceanic track, valid over a period of time.
+ */
+export type OceanicTrack = {
+/**
+ * `NAT`
+ */
+system: string,
+/**
+ * The identifier of the track, a letter (e.g. `A`)
+ */
+ident: string,
+/**
+ * `east` or `west`, when the message tells
+ */
+direction?: string,
+/**
+ * The publishing center: CZQX (Gander) or EGGX (Shanwick)
+ */
+source?: string,
+/**
+ * The NOTAM number, e.g. `CZQX1217/26`
+ */
+notam?: string,
+/**
+ * The track message identifier (TMI), e.g. `351`
+ */
+tmi?: string,
+/**
+ * Start of validity, ISO 8601 UTC (e.g. `2026-12-17T01:00:00Z`)
+ */
+valid_from?: string,
+/**
+ * End of validity, ISO 8601 UTC
+ */
+valid_to?: string,
+/**
+ * The points of the track, in order
+ */
+points: Array<TrackPoint>,
+/**
+ * Flight levels for eastbound traffic (NAT)
+ */
+east_levels: Array<number>,
+/**
+ * Flight levels for westbound traffic (NAT)
+ */
+west_levels: Array<number>,
+/**
+ * North American routes (NAR), from an inland fix to the oceanic entry
+ * point, e.g. `N701A`
+ */
+nar: Array<string>,
+/**
+ * European routes, from the oceanic exit point
+ */
+eur: Array<string>,
+/**
+ * Remarks attached to the track
+ */
+remarks?: string, };
+
 export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in string]: JsonValue } | null;
 
 export type ArcgisFeatureCollectionInput = { features?: Array<JsonValue> | null, };

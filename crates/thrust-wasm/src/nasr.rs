@@ -50,6 +50,16 @@ pub struct NasrResolver {
 
 #[wasm_bindgen]
 impl NasrResolver {
+    /// Place the named points of oceanic tracks (from `parseFaaNat`,
+    /// `parseNat`, etc.) with the navigation points of this resolver.
+    #[wasm_bindgen(js_name = resolveTracks, unchecked_return_type = "OceanicTrack[]")]
+    pub fn resolve_tracks(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "OceanicTrack[]")] tracks: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        crate::oceanic::resolve_tracks(tracks, &self.navaid_index, &self.navaids)
+    }
+
     fn resolve_procedure_by_kind(&self, kind: &str, name: &str) -> Option<ProcedureRecord> {
         let key = name.to_uppercase();
         let idx = match kind {

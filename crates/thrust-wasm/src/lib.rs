@@ -4,6 +4,7 @@ mod faa_arcgis;
 mod field15;
 mod models;
 mod nasr;
+mod oceanic;
 mod utils;
 
 use wasm_bindgen::prelude::*;
@@ -16,6 +17,7 @@ pub use eurocontrol::EurocontrolResolver;
 pub use faa_arcgis::FaaArcgisResolver;
 pub use field15::parse_field15;
 pub use nasr::NasrResolver;
+pub use oceanic::{parse_faa_nat, parse_nat};
 use utils::set_panic_hook;
 
 #[wasm_bindgen]
@@ -43,6 +45,7 @@ mod typescript_tests {
         ProcedureRecord,
     };
     use thrust::data::field15::{Altitude, Connector, Field15Element, Modifier, Point, Speed};
+    use thrust::data::oceanic::{OceanicTrack, TrackPoint};
     use ts_rs::{Config, TS};
 
     const TYPES_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/types.d.ts");
@@ -72,6 +75,8 @@ mod typescript_tests {
             Point,
             Connector,
             Field15Element,
+            TrackPoint,
+            OceanicTrack,
             serde_json::Value,
             ArcgisFeatureCollectionInput,
             AirportRecord,

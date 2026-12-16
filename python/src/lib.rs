@@ -9,6 +9,7 @@ pub mod airways;
 pub mod field15;
 pub mod intervals;
 pub mod navpoints;
+pub mod oceanic;
 
 #[pymodule]
 #[pyo3(name = "core")]
@@ -26,6 +27,10 @@ fn thrust(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     let field15_mod = field15::init(py)?;
     m.add_submodule(&field15_mod)?;
     modules.set_item("thrust.core.field15", &field15_mod)?;
+
+    let oceanic_mod = oceanic::init(py)?;
+    m.add_submodule(&oceanic_mod)?;
+    modules.set_item("thrust.core.oceanic", &oceanic_mod)?;
 
     let airports_mod = airports::init(py)?;
     m.add_submodule(&airports_mod)?;
