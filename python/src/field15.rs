@@ -128,9 +128,15 @@ impl AiracDatabase {
         Ok(Self { database })
     }
 
-    fn enrich_route(&self, route: String) -> Vec<Segment> {
+    /// Resolve a field 15 route into segments. The departure and arrival
+    /// airports (ICAO codes, optional) select the SID and STAR procedures
+    /// when the same designator is published for several airports.
+    #[pyo3(signature = (route, origin=None, destination=None))]
+    fn enrich_route(&self, route: String, origin: Option<String>, destination: Option<String>) -> Vec<Segment> {
         let elements = Field15Parser::parse(&route);
-        let enriched = self.database.enrich_route(elements);
+        let enriched =
+            self.database
+                .enrich_route_with_airports(elements, origin.as_deref(), destination.as_deref());
         enriched.into_iter().map(Segment::from).collect()
     }
 }

@@ -155,11 +155,29 @@ impl AirwayDatabase {
         points
     }
 
+    /// Whether a procedure belongs to an airport (ICAO code); any airport if None.
+    fn procedure_at(&self, airport_ref: &Option<String>, icao: Option<&str>) -> bool {
+        match icao {
+            None => true,
+            Some(icao) => airport_ref
+                .as_ref()
+                .and_then(|id| self.airports.get(id))
+                .is_some_and(|airport| airport.icao.trim().eq_ignore_ascii_case(icao.trim())),
+        }
+    }
+
     /// Resolve SID procedures by designator as route-like segments.
     pub fn resolve_sid_routes(&self, name: &str) -> Vec<ResolvedRoute> {
+        self.resolve_sid_routes_at(name, None)
+    }
+
+    /// Resolve SID procedures by designator, departing from an airport (ICAO
+    /// code) if given, as route-like segments.
+    pub fn resolve_sid_routes_at(&self, name: &str, origin: Option<&str>) -> Vec<ResolvedRoute> {
         self.standard_instrument_departures
             .values()
             .filter(|sid| sid.designator.trim().eq_ignore_ascii_case(name))
+            .filter(|sid| self.procedure_at(&sid.airport_heliport, origin))
             .map(|sid| {
                 let segments = self
                     .departure_legs
@@ -191,9 +209,16 @@ impl AirwayDatabase {
 
     /// Resolve STAR procedures by designator as route-like segments.
     pub fn resolve_star_routes(&self, name: &str) -> Vec<ResolvedRoute> {
+        self.resolve_star_routes_at(name, None)
+    }
+
+    /// Resolve STAR procedures by designator, arriving at an airport (ICAO
+    /// code) if given, as route-like segments.
+    pub fn resolve_star_routes_at(&self, name: &str, destination: Option<&str>) -> Vec<ResolvedRoute> {
         self.standard_instrument_arrivals
             .values()
             .filter(|star| star.designator.trim().eq_ignore_ascii_case(name))
+            .filter(|star| self.procedure_at(&star.airport_heliport, destination))
             .map(|star| {
                 let segments = self
                     .arrival_legs
@@ -783,6 +808,20 @@ impl AirwayDatabase {
     /// along with optional altitude and speed constraints.
     /// All points and airways are resolved against the database.
     pub fn enrich_route(&self, elements: Vec<Field15Element>) -> Vec<ResolvedRouteSegment> {
+        self.enrich_route_with_airports(elements, None, None)
+    }
+
+    /// Enrich a sequence of Field15Elements into resolved route segments, as
+    /// [`enrich_route`](Self::enrich_route), with the departure and arrival
+    /// airports (ICAO codes) to select the SID and STAR procedures: the same
+    /// designator may be published for several airports. A procedure not
+    /// published for the given airport is looked for at any airport.
+    pub fn enrich_route_with_airports(
+        &self,
+        elements: Vec<Field15Element>,
+        origin: Option<&str>,
+        destination: Option<&str>,
+    ) -> Vec<ResolvedRouteSegment> {
         let mut altitude = None;
         let mut speed = None;
 
@@ -833,7 +872,11 @@ impl AirwayDatabase {
                     }
                 }
                 Field15Element::Connector(Connector::Sid(name)) => {
-                    let lookup = self.resolve_sid_routes(name);
+                    let mut lookup = self.resolve_sid_routes_at(name, origin);
+                    if lookup.is_empty() && origin.is_some() {
+                        tracing::warn!("No SID '{}' found at {:?}, looking at any airport", name, origin);
+                        lookup = self.resolve_sid_routes(name);
+                    }
                     if lookup.is_empty() {
                         tracing::warn!("No SID found for identifier '{}'", name);
                         resolved.push(EnrichedCandidates::Direct());
@@ -847,7 +890,11 @@ impl AirwayDatabase {
                     }
                 }
                 Field15Element::Connector(Connector::Star(name)) => {
-                    let lookup = self.resolve_star_routes(name);
+                    let mut lookup = self.resolve_star_routes_at(name, destination);
+                    if lookup.is_empty() && destination.is_some() {
+                        tracing::warn!("No STAR '{}' found at {:?}, looking at any airport", name, destination);
+                        lookup = self.resolve_star_routes(name);
+                    }
                     if lookup.is_empty() {
                         tracing::warn!("No STAR found for identifier '{}'", name);
                         resolved.push(EnrichedCandidates::Direct());
