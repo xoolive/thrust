@@ -6,8 +6,14 @@ center, NOTAM number, track message identifier (TMI), validity period
 (``valid_from``, ``valid_to``, ISO 8601 UTC), points (with coordinates when
 given as such), flight levels and connecting routes.
 
->>> from thrust.oceanic import fetch_faa_nat
+Named points (e.g. ``RESNO``) come without coordinates in the messages:
+``resolve_points()`` places them with a source of navigation points.
+
+>>> from thrust.navpoints import AixmNavpointsSource
+>>> from thrust.oceanic import fetch_faa_nat, resolve_points
 >>> tracks = fetch_faa_nat()  # doctest: +SKIP
+>>> source = AixmNavpointsSource("AIRAC_2508")  # doctest: +SKIP
+>>> tracks = resolve_points(tracks, source)  # doctest: +SKIP
 """
 
 from __future__ import annotations
@@ -21,6 +27,7 @@ from .core.oceanic import (
     parse_nat,
     parse_nms_notams,
     parse_pacots,
+    resolve_points,
 )
 
 __all__ = [
@@ -30,6 +37,7 @@ __all__ = [
     "parse_nat",
     "parse_nms_notams",
     "parse_pacots",
+    "resolve_points",
 ]
 
 

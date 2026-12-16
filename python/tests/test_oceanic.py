@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-from thrust.oceanic import parse_faa_nat, parse_pacots
+from thrust.oceanic import parse_faa_nat, parse_pacots, resolve_points
 
 DATA = Path(__file__).parent / "data"
 
@@ -37,3 +37,20 @@ def test_pacots_tdm() -> None:
     assert track["valid_from"] == "2026-11-03T19:00:00Z"
     assert [p["name"] for p in track["points"]][-1] == "TONIK"
     assert track["remarks"] == "TRK B NOT AVAILABLE"
+
+
+def test_resolve_points() -> None:
+    tracks = parse_faa_nat((DATA / "faa_nat.json").read_text())
+    positions = {
+        "NEEKO": [(53.5, -56.0), (-40.0, 170.0)],
+        "RESNO": [(55.0, -15.0)],
+    }
+    resolved = resolve_points(tracks, lambda name: positions.get(name, []))
+    v = resolved[0]
+    assert v["points"][0] == {
+        "name": "NEEKO",
+        "latitude": 53.5,
+        "longitude": -56.0,
+    }
+    assert v["points"][5]["longitude"] == -15.0
+    assert "latitude" not in v["points"][6]  # NETKI: unknown here

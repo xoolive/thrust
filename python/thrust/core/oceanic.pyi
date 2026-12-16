@@ -1,4 +1,7 @@
-from typing import Any
+from typing import Any, Callable, Iterable, Protocol
+
+class _Source(Protocol):
+    def resolve_point(self, code: str, kind: str | None) -> Iterable[Any]: ...
 
 FAA_NAT_URL: str
 
@@ -8,3 +11,7 @@ def parse_pacots(
     text: str, valid_from: str | None = None, valid_to: str | None = None
 ) -> list[dict[str, Any]]: ...
 def parse_nms_notams(json: str) -> list[dict[str, Any]]: ...
+def resolve_points(
+    tracks: list[dict[str, Any]],
+    source: _Source | Callable[[str], Iterable[Any]],
+) -> list[dict[str, Any]]: ...

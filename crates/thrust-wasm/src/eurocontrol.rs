@@ -657,6 +657,16 @@ fn procedure_lookup_keys(name: &str) -> Vec<String> {
 
 #[wasm_bindgen]
 impl EurocontrolResolver {
+    /// Place the named points of oceanic tracks (from `parseFaaNat`,
+    /// `parseNat`, etc.) with the navigation points of this resolver.
+    #[wasm_bindgen(js_name = resolveTracks, unchecked_return_type = "OceanicTrack[]")]
+    pub fn resolve_tracks(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "OceanicTrack[]")] tracks: JsValue,
+    ) -> Result<JsValue, JsValue> {
+        crate::oceanic::resolve_tracks(tracks, &self.navaid_index, &self.navaids)
+    }
+
     #[wasm_bindgen(constructor)]
     pub fn new(
         #[wasm_bindgen(unchecked_param_type = "Record<string, Uint8Array>")] aixm_folder: JsValue,

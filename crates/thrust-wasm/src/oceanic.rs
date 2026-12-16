@@ -1,6 +1,10 @@
+use std::collections::HashMap;
+
 use wasm_bindgen::prelude::*;
 
 use thrust::data::oceanic::{self, OceanicTrack};
+
+use crate::models::NavpointRecord;
 
 fn to_js(tracks: &[OceanicTrack]) -> Result<JsValue, JsValue> {
     let serializer = serde_wasm_bindgen::Serializer::json_compatible();
@@ -33,5 +37,29 @@ pub fn parse_pacots(text: &str, valid_from: Option<String>, valid_to: Option<Str
 #[wasm_bindgen(js_name = parseNmsNotams, unchecked_return_type = "OceanicTrack[]")]
 pub fn parse_nms_notams(json: &str) -> Result<JsValue, JsValue> {
     let tracks = oceanic::parse_nms_notams(json).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    to_js(&tracks)
+}
+
+/// Places the named points of tracks with the navigation points of a
+/// resolver (shared by `resolveTracks` of each resolver).
+pub(crate) fn resolve_tracks(
+    tracks: JsValue,
+    index: &HashMap<String, Vec<usize>>,
+    navaids: &[NavpointRecord],
+) -> Result<JsValue, JsValue> {
+    let mut tracks: Vec<OceanicTrack> =
+        serde_wasm_bindgen::from_value(tracks).map_err(|e| JsValue::from_str(&e.to_string()))?;
+    oceanic::resolve_points(&mut tracks, |name| {
+        index
+            .get(&name.to_uppercase())
+            .map(|indices| {
+                indices
+                    .iter()
+                    .filter_map(|&i| navaids.get(i))
+                    .map(|n| (n.latitude, n.longitude))
+                    .collect()
+            })
+            .unwrap_or_default()
+    });
     to_js(&tracks)
 }

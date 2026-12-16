@@ -576,6 +576,56 @@ pub fn parse_nms_notams(json: &str) -> Result<Vec<OceanicTrack>, ThrustError> {
     Ok(parse_notams(notams))
 }
 
+/// Places the named points of tracks (e.g. `RESNO`), which come without
+/// coordinates in the messages.
+///
+/// `candidates` returns the possible positions of a name, from any source of
+/// navigation data. When a name has several positions, the nearest to the
+/// neighbouring points of the track is kept. Returns the number of points
+/// left without coordinates.
+pub fn resolve_points<F>(tracks: &mut [OceanicTrack], mut candidates: F) -> usize
+where
+    F: FnMut(&str) -> Vec<(f64, f64)>,
+{
+    let mut unresolved = 0;
+    for track in tracks.iter_mut() {
+        for i in 0..track.points.len() {
+            if track.points[i].latitude.is_some() {
+                continue;
+            }
+            let options = candidates(&track.points[i].name);
+            if options.is_empty() {
+                unresolved += 1;
+                continue;
+            }
+            let position = |p: &TrackPoint| p.latitude.zip(p.longitude);
+            let reference = track.points[..i]
+                .iter()
+                .rev()
+                .find_map(position)
+                .or_else(|| track.points[i + 1..].iter().find_map(position));
+            let best = match reference {
+                Some((lat0, lon0)) => {
+                    let cos = lat0.to_radians().cos();
+                    let distance = |&(lat, lon): &(f64, f64)| {
+                        let dlon = ((lon - lon0 + 540.0) % 360.0 - 180.0) * cos;
+                        (lat - lat0).powi(2) + dlon.powi(2)
+                    };
+                    options
+                        .iter()
+                        .copied()
+                        .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+                        .unwrap_or(options[0])
+                }
+                None => options[0],
+            };
+            track.points[i].latitude = Some(best.0);
+            track.points[i].longitude = Some(best.1);
+        }
+    }
+    unresolved
+}
+
 /// Fetches and parses the current North Atlantic tracks from the FAA.
 pub fn fetch_faa_nat() -> Result<Vec<OceanicTrack>, ThrustError> {
     #[cfg(not(feature = "net"))]
@@ -666,6 +716,20 @@ END OF PART TWO OF TWO PARTS";
         assert_eq!(tracks[0].source.as_deref(), Some("EGGX"));
         assert_eq!(tracks[0].notam.as_deref(), Some("EGGX1231/26"));
         assert_eq!(tracks[1].tmi.as_deref(), Some("365"));
+    }
+
+    #[test]
+    fn resolve() {
+        let mut tracks = parse_nat(NAT_PART_2, 2026);
+        let unresolved = resolve_points(&mut tracks, |name| match name {
+            // two candidates: the nearest to 55/20 is kept
+            "RESNO" => vec![(-10.0, 100.0), (55.0, -15.0)],
+            _ => vec![],
+        });
+        assert_eq!(unresolved, 1); // RIKAL
+        assert_eq!(tracks[0].points[0].latitude, Some(55.0));
+        assert_eq!(tracks[0].points[0].longitude, Some(-15.0));
+        assert_eq!(tracks[0].points[5].latitude, None);
     }
 
     #[test]
