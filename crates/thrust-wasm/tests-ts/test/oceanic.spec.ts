@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-import type { OceanicTrack } from "../../pkg/thrust_wasm";
+import type { OceanicTrack } from "../../types";
 import { loadWasmModule } from "./helpers";
 
 const wasmModule = await loadWasmModule();
