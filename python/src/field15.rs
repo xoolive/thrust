@@ -1,4 +1,8 @@
-use pyo3::{exceptions::PyOSError, prelude::*, types::PyDict};
+use pyo3::{
+    exceptions::{PyOSError, PyValueError},
+    prelude::*,
+    types::PyDict,
+};
 use thrust::data::eurocontrol::database::{AirwayDatabase, ResolvedPoint, ResolvedRouteSegment};
 use thrust::data::field15::Field15Parser;
 
@@ -131,8 +135,23 @@ impl AiracDatabase {
     }
 }
 
+/// Parse a raw ICAO field 15 route string into a list of tokens.
+///
+/// Each token is the JSON form of a Field15Element, as in the WASM binding
+/// (parseField15): {"waypoint": "LACOU"}, {"airway": "UM184"}, "DCT",
+/// {"SID": "RANUX1A"}, {"STAR": "LORNI1A"}, {"speed": ..., "altitude": ...},
+/// {"coords": [lat, lon]}, etc.
+#[pyfunction]
+fn parse(py: Python<'_>, route: &str) -> PyResult<Py<PyAny>> {
+    let elements = Field15Parser::parse(route);
+    let json = serde_json::to_string(&elements).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let loads = py.import("json")?.getattr("loads")?;
+    Ok(loads.call1((json,))?.unbind())
+}
+
 pub fn init(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     let m = PyModule::new(py, "field15")?;
+    m.add_function(wrap_pyfunction!(parse, &m)?)?;
     m.add_class::<AiracDatabase>()?;
     m.add_class::<Point>()?;
     m.add_class::<Segment>()?;

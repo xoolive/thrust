@@ -17,3 +17,6 @@ class Segment:
 class AiracDatabase:
     def __init__(self, path: str) -> None: ...
     def enrich_route(self, route: str) -> list[Segment]: ...
+
+def parse(route: str) -> list[Any]:
+    """Parse a raw ICAO field 15 route string into a list of tokens."""
