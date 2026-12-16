@@ -3,7 +3,7 @@
 Each track is a dictionary with its identifier, direction, publishing
 center, NOTAM number, track message identifier (TMI), validity period
 (``valid_from``, ``valid_to``, ISO 8601 UTC), points (with coordinates when
-given as such), flight levels and connecting routes.
+given as such), flight levels, and North American (NAR) and European routes.
 
 Named points (e.g. ``RESNO``) come without coordinates in the messages:
 ``resolve_points()`` places them with a source of navigation points.

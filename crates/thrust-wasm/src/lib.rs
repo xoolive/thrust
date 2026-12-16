@@ -45,7 +45,7 @@ mod typescript_tests {
         ProcedureRecord,
     };
     use thrust::data::field15::{Altitude, Connector, Field15Element, Modifier, Point, Speed};
-    use thrust::data::oceanic::{OceanicTrack, TrackPoint, TrackRoute};
+    use thrust::data::oceanic::{OceanicTrack, TrackPoint};
     use ts_rs::{Config, TS};
 
     const TYPES_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/types.d.ts");
@@ -76,7 +76,6 @@ mod typescript_tests {
             Connector,
             Field15Element,
             TrackPoint,
-            TrackRoute,
             OceanicTrack,
             serde_json::Value,
             ArcgisFeatureCollectionInput,

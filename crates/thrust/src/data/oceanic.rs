@@ -35,18 +35,6 @@ pub struct TrackPoint {
     pub longitude: Option<f64>,
 }
 
-/// A connecting route of an oceanic track: North American routes (NAR), from
-/// an inland fix to the oceanic entry point, or European routes.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-pub struct TrackRoute {
-    /// The kind of route as written in the message: `NAR`, `EUR RTS EAST`,
-    /// `EUR RTS WEST`
-    pub kind: String,
-    /// The route itself
-    pub route: String,
-}
-
 /// An oceanic track, valid over a period of time.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -80,8 +68,11 @@ pub struct OceanicTrack {
     pub east_levels: Vec<u16>,
     /// Flight levels for westbound traffic (NAT)
     pub west_levels: Vec<u16>,
-    /// The connecting routes
-    pub routes: Vec<TrackRoute>,
+    /// North American routes (NAR), from an inland fix to the oceanic entry
+    /// point, e.g. `N701A`
+    pub nar: Vec<String>,
+    /// European routes, from the oceanic exit point
+    pub eur: Vec<String>,
     /// Remarks attached to the track
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remarks: Option<String>,
@@ -101,7 +92,8 @@ impl OceanicTrack {
             points: Vec::new(),
             east_levels: Vec::new(),
             west_levels: Vec::new(),
-            routes: Vec::new(),
+            nar: Vec::new(),
+            eur: Vec::new(),
             remarks: None,
         }
     }
@@ -257,11 +249,14 @@ pub fn parse_nat(text: &str, year: i32) -> Vec<OceanicTrack> {
         if let Some((kind, rest)) = route {
             let rest = clean(rest);
             if let Some(track) = tracks.last_mut() {
-                if rest != "NIL" && !rest.is_empty() {
-                    track.routes.push(TrackRoute {
-                        kind: kind.to_string(),
-                        route: rest,
-                    });
+                let names = rest
+                    .split_whitespace()
+                    .filter(|name| *name != "NIL")
+                    .map(str::to_string);
+                if *kind == "NAR" {
+                    track.nar.extend(names);
+                } else {
+                    track.eur.extend(names);
                 }
             }
             continue;
@@ -502,8 +497,9 @@ END OF PART TWO OF TWO PARTS";
         assert_eq!(a.points[1].latitude, Some(52.5));
         assert_eq!(a.points[1].longitude, Some(-50.0));
         assert_eq!(a.west_levels, vec![340, 350, 360]);
-        assert_eq!(a.routes[0].route, "N619B N605A");
-        assert!(tracks[1].routes.is_empty());
+        assert_eq!(a.nar, vec!["N619B", "N605A"]);
+        assert!(a.eur.is_empty());
+        assert!(tracks[1].nar.is_empty());
     }
 
     #[test]

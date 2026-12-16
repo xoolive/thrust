@@ -76,21 +76,6 @@ latitude?: number,
 longitude?: number, };
 
 /**
- * A connecting route of an oceanic track: North American routes (NAR), from
- * an inland fix to the oceanic entry point, or European routes.
- */
-export type TrackRoute = {
-/**
- * The kind of route as written in the message: `NAR`, `EUR RTS EAST`,
- * `EUR RTS WEST`
- */
-kind: string,
-/**
- * The route itself
- */
-route: string, };
-
-/**
  * An oceanic track, valid over a period of time.
  */
 export type OceanicTrack = {
@@ -139,9 +124,14 @@ east_levels: Array<number>,
  */
 west_levels: Array<number>,
 /**
- * The connecting routes
+ * North American routes (NAR), from an inland fix to the oceanic entry
+ * point, e.g. `N701A`
  */
-routes: Array<TrackRoute>,
+nar: Array<string>,
+/**
+ * European routes, from the oceanic exit point
+ */
+eur: Array<string>,
 /**
  * Remarks attached to the track
  */

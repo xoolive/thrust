@@ -21,7 +21,8 @@ def test_faa_nat() -> None:
         "longitude": -50.0,
     }
     assert x["east_levels"] == [340, 350, 360, 370, 380, 390, 400]
-    assert x["routes"] == [{"kind": "NAR", "route": "N619B N605A"}]
+    assert x["nar"] == ["N619B", "N605A"]
+    assert x["eur"] == []
     json.dumps(tracks)
 
 
