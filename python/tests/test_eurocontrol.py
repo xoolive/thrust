@@ -101,3 +101,23 @@ def test_ddr_sources_parse_when_folder_available() -> None:
     assert len(navpoint_src.resolve_point("GAI", "navaid")) >= 1
     assert len(navpoint_src.resolve_point("TOU", "navaid")) >= 1
     assert len(DdrAirwaysSource(path).resolve_airway("UM605")) >= 1
+
+
+def test_enrich_route_selects_procedures_at_airports() -> None:
+    from thrust.core.field15 import AiracDatabase
+
+    database = AiracDatabase(str(_aixm_path()))
+    # KEPER9E is published for Paris-Charles de Gaulle and Paris-Le Bourget
+    route = (
+        "N0430F300 FISTO7B FISTO DCT POI DCT PEPAX UT182 "
+        "NIMER/N0401F240 UT182 KEPER KEPER9E"
+    )
+    for destination in ("LFPG", "LFPB"):
+        segments = database.enrich_route(
+            route, origin="LFBO", destination=destination
+        )
+        assert segments[0].to_dict()["start"]["name"] == "LFBO"
+        assert segments[-1].to_dict()["end"]["name"] == destination
+    # unknown airport: the procedure is looked for at any airport
+    segments = database.enrich_route(route, destination="XXXX")
+    assert segments[-1].to_dict()["end"]["name"] in ("LFPG", "LFPB")
