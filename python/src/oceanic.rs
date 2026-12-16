@@ -1,4 +1,4 @@
-//! Python bindings for oceanic tracks (NAT, PACOTS).
+//! Python bindings for oceanic tracks (NAT).
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -22,20 +22,6 @@ fn parse_nat(py: Python<'_>, text: &str, year: i32) -> PyResult<Py<PyAny>> {
 #[pyfunction]
 fn parse_faa_nat(py: Python<'_>, json: &str) -> PyResult<Py<PyAny>> {
     let tracks = oceanic::parse_faa_nat(json).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    to_python(py, &tracks)
-}
-
-/// Parse a Pacific track message: Oakland TDM or Fukuoka FLEX ROUTE blocks.
-#[pyfunction]
-#[pyo3(signature = (text, valid_from=None, valid_to=None))]
-fn parse_pacots(py: Python<'_>, text: &str, valid_from: Option<&str>, valid_to: Option<&str>) -> PyResult<Py<PyAny>> {
-    to_python(py, &oceanic::parse_pacots(text, valid_from, valid_to))
-}
-
-/// Parse a response of the FAA NOTAM Management Service API (GeoJSON).
-#[pyfunction]
-fn parse_nms_notams(py: Python<'_>, json: &str) -> PyResult<Py<PyAny>> {
-    let tracks = oceanic::parse_nms_notams(json).map_err(|e| PyValueError::new_err(e.to_string()))?;
     to_python(py, &tracks)
 }
 
@@ -93,8 +79,6 @@ pub fn init(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     let m = PyModule::new(py, "oceanic")?;
     m.add_function(wrap_pyfunction!(parse_nat, &m)?)?;
     m.add_function(wrap_pyfunction!(parse_faa_nat, &m)?)?;
-    m.add_function(wrap_pyfunction!(parse_pacots, &m)?)?;
-    m.add_function(wrap_pyfunction!(parse_nms_notams, &m)?)?;
     m.add_function(wrap_pyfunction!(resolve_points, &m)?)?;
     m.add("FAA_NAT_URL", oceanic::FAA_NAT_URL)?;
     Ok(m)

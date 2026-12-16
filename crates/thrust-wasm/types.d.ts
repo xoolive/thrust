@@ -76,13 +76,13 @@ latitude?: number,
 longitude?: number, };
 
 /**
- * A connecting route of an oceanic track, e.g. North American routes (NAR),
- * European routes, or the domestic routes to Japan or to the US west coast.
+ * A connecting route of an oceanic track: North American routes (NAR), from
+ * an inland fix to the oceanic entry point, or European routes.
  */
 export type TrackRoute = {
 /**
- * The kind of route as written in the message, e.g. `NAR`,
- * `EUR RTS EAST`, `JAPAN ROUTE`, `RTS`
+ * The kind of route as written in the message: `NAR`, `EUR RTS EAST`,
+ * `EUR RTS WEST`
  */
 kind: string,
 /**
@@ -95,11 +95,11 @@ route: string, };
  */
 export type OceanicTrack = {
 /**
- * `NAT` or `PACOTS`
+ * `NAT`
  */
 system: string,
 /**
- * The identifier of the track: a letter (e.g. `A`) or a number (e.g. `11`)
+ * The identifier of the track, a letter (e.g. `A`)
  */
 ident: string,
 /**
@@ -107,7 +107,7 @@ ident: string,
  */
 direction?: string,
 /**
- * The publishing center: CZQX, EGGX, KZAK, RJJJ
+ * The publishing center: CZQX (Gander) or EGGX (Shanwick)
  */
 source?: string,
 /**

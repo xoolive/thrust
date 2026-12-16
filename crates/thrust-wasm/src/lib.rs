@@ -17,7 +17,7 @@ pub use eurocontrol::EurocontrolResolver;
 pub use faa_arcgis::FaaArcgisResolver;
 pub use field15::parse_field15;
 pub use nasr::NasrResolver;
-pub use oceanic::{parse_faa_nat, parse_nat, parse_nms_notams, parse_pacots};
+pub use oceanic::{parse_faa_nat, parse_nat};
 use utils::set_panic_hook;
 
 #[wasm_bindgen]

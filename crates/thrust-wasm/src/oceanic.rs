@@ -26,20 +26,6 @@ pub fn parse_faa_nat(json: &str) -> Result<JsValue, JsValue> {
     to_js(&tracks)
 }
 
-/// Parse a Pacific track message: Oakland TDM or Fukuoka FLEX ROUTE blocks.
-/// For Fukuoka messages, the validity is the one of the NOTAM (ISO 8601).
-#[wasm_bindgen(js_name = parsePacots, unchecked_return_type = "OceanicTrack[]")]
-pub fn parse_pacots(text: &str, valid_from: Option<String>, valid_to: Option<String>) -> Result<JsValue, JsValue> {
-    to_js(&oceanic::parse_pacots(text, valid_from.as_deref(), valid_to.as_deref()))
-}
-
-/// Parse a response of the FAA NOTAM Management Service API (GeoJSON).
-#[wasm_bindgen(js_name = parseNmsNotams, unchecked_return_type = "OceanicTrack[]")]
-pub fn parse_nms_notams(json: &str) -> Result<JsValue, JsValue> {
-    let tracks = oceanic::parse_nms_notams(json).map_err(|e| JsValue::from_str(&e.to_string()))?;
-    to_js(&tracks)
-}
-
 /// Places the named points of tracks with the navigation points of a
 /// resolver (shared by `resolveTracks` of each resolver).
 pub(crate) fn resolve_tracks(

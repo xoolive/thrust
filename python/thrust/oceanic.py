@@ -1,5 +1,4 @@
-"""Organized track systems over the oceans: North Atlantic Tracks (NAT) and
-the Pacific Organized Track System (PACOTS).
+"""Organized track systems over the oceans: North Atlantic Tracks (NAT).
 
 Each track is a dictionary with its identifier, direction, publishing
 center, NOTAM number, track message identifier (TMI), validity period
@@ -25,8 +24,6 @@ from .core.oceanic import (
     FAA_NAT_URL,
     parse_faa_nat,
     parse_nat,
-    parse_nms_notams,
-    parse_pacots,
     resolve_points,
 )
 
@@ -35,8 +32,6 @@ __all__ = [
     "fetch_faa_nat",
     "parse_faa_nat",
     "parse_nat",
-    "parse_nms_notams",
-    "parse_pacots",
     "resolve_points",
 ]
 

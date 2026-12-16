@@ -1,19 +1,16 @@
-//! Organized track systems over the oceans: North Atlantic Tracks (NAT) and
-//! the Pacific Organized Track System (PACOTS).
+//! Organized track systems over the oceans: North Atlantic Tracks (NAT).
 //!
-//! Tracks are published as NOTAMs, several times a day, and are valid for a
-//! few hours. This module parses the messages into [`OceanicTrack`] values,
+//! Tracks are published as NOTAMs, twice a day, and are valid for a few
+//! hours. This module parses the messages into [`OceanicTrack`] values,
 //! with their validity period, so that they can be stored with their dates:
 //!
 //! - North Atlantic track messages, sent in parts by Gander (CZQX) and
 //!   Shanwick (EGGX), with [`parse_nat`];
 //! - the public FAA feed of the current North Atlantic tracks
-//!   (<https://nms.aim.faa.gov/datanat/nat.json>), with [`parse_faa_nat`];
-//! - Pacific track messages, with [`parse_pacots`]: the one-line track
-//!   definition messages (`TDM TRK`) of Oakland (KZAK), and the `FLEX ROUTE`
-//!   blocks of Fukuoka (RJJJ);
-//! - responses of the FAA NOTAM Management Service (NMS) API, which carries
-//!   both systems, with [`parse_nms_notams`].
+//!   (<https://nms.aim.faa.gov/datanat/nat.json>), with [`parse_faa_nat`].
+//!
+//! Named points come without coordinates: [`resolve_points`] places them
+//! with any source of navigation points.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -38,13 +35,13 @@ pub struct TrackPoint {
     pub longitude: Option<f64>,
 }
 
-/// A connecting route of an oceanic track, e.g. North American routes (NAR),
-/// European routes, or the domestic routes to Japan or to the US west coast.
+/// A connecting route of an oceanic track: North American routes (NAR), from
+/// an inland fix to the oceanic entry point, or European routes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 pub struct TrackRoute {
-    /// The kind of route as written in the message, e.g. `NAR`,
-    /// `EUR RTS EAST`, `JAPAN ROUTE`, `RTS`
+    /// The kind of route as written in the message: `NAR`, `EUR RTS EAST`,
+    /// `EUR RTS WEST`
     pub kind: String,
     /// The route itself
     pub route: String,
@@ -55,14 +52,14 @@ pub struct TrackRoute {
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[cfg_attr(feature = "typescript", ts(optional_fields))]
 pub struct OceanicTrack {
-    /// `NAT` or `PACOTS`
+    /// `NAT`
     pub system: String,
-    /// The identifier of the track: a letter (e.g. `A`) or a number (e.g. `11`)
+    /// The identifier of the track, a letter (e.g. `A`)
     pub ident: String,
     /// `east` or `west`, when the message tells
     #[serde(skip_serializing_if = "Option::is_none")]
     pub direction: Option<String>,
-    /// The publishing center: CZQX, EGGX, KZAK, RJJJ
+    /// The publishing center: CZQX (Gander) or EGGX (Shanwick)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     /// The NOTAM number, e.g. `CZQX1217/26`
@@ -113,7 +110,7 @@ impl OceanicTrack {
 /// Parses the coordinates of a track point.
 ///
 /// Accepted forms: `55/20` (55°N 20°W), `5230/50` (52°30'N 50°W),
-/// `52N140W`, `50N180E`, `5230N14000W`.
+/// `52N030W`, `5230N03000W`.
 pub fn parse_coordinates(token: &str) -> Option<(f64, f64)> {
     let token = token.trim().trim_end_matches('-');
     if let Some((lat, lon)) = token.split_once('/') {
@@ -295,154 +292,6 @@ pub fn parse_nat(text: &str, year: i32) -> Vec<OceanicTrack> {
     tracks
 }
 
-/// `2611031900` (yymmddhhmm) → ISO 8601
-fn tdm_time(text: &str) -> Option<String> {
-    if text.len() != 10 || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    Some(format!(
-        "20{}-{}-{}T{}:{}:00Z",
-        &text[..2],
-        &text[2..4],
-        &text[4..6],
-        &text[6..8],
-        &text[8..10]
-    ))
-}
-
-/// Oakland track definition messages:
-/// `(TDM TRK E 261103190001 2611031900 2611040800 BOXER ... RTS/... RMK/...)`
-fn parse_tdm(text: &str) -> Vec<OceanicTrack> {
-    let mut tracks = Vec::new();
-    for message in text.split("TDM TRK").skip(1) {
-        let message = message.split(')').next().unwrap_or(message);
-        let (body, remarks) = match message.split_once("RMK/") {
-            Some((body, remarks)) => (body, Some(clean(remarks))),
-            None => (message, None),
-        };
-        let (body, routes) = match body.split_once("RTS/") {
-            Some((body, routes)) => (body, Some(clean(routes))),
-            None => (body, None),
-        };
-        let tokens: Vec<&str> = body.split_whitespace().collect();
-        if tokens.len() < 4 {
-            continue;
-        }
-        let mut track = OceanicTrack::new("PACOTS", tokens[0]);
-        track.tmi = Some(tokens[1].to_string());
-        track.valid_from = tdm_time(tokens[2]);
-        track.valid_to = tdm_time(tokens[3]);
-        track.direction = Some(
-            if tokens[0].chars().all(|c| c.is_ascii_digit()) {
-                "east"
-            } else {
-                "west"
-            }
-            .to_string(),
-        );
-        track.points = tokens[4..].iter().map(|p| track_point(p)).collect();
-        if let Some(routes) = routes.filter(|r| !r.is_empty()) {
-            track.routes.push(TrackRoute {
-                kind: "RTS".to_string(),
-                route: routes,
-            });
-        }
-        track.remarks = remarks.filter(|r| !r.is_empty() && r != "0");
-        tracks.push(track);
-    }
-    tracks
-}
-
-/// Fukuoka messages: `TRACK 1.` followed by `FLEX ROUTE : ...`, other routes
-/// and remarks, with continuation lines.
-fn parse_flex(text: &str) -> Vec<OceanicTrack> {
-    let mut tracks: Vec<OceanicTrack> = Vec::new();
-    let direction = if text.contains("EASTBOUND") {
-        Some("east".to_string())
-    } else if text.contains("WESTBOUND") {
-        Some("west".to_string())
-    } else {
-        None
-    };
-    // (field, content) of the current track
-    let mut fields: Vec<(String, String)> = Vec::new();
-
-    fn finish(track: Option<&mut OceanicTrack>, fields: &mut Vec<(String, String)>) {
-        let Some(track) = track else {
-            fields.clear();
-            return;
-        };
-        let mut remarks = Vec::new();
-        for (field, content) in fields.drain(..) {
-            let content = clean(&content);
-            match field.as_str() {
-                "FLEX ROUTE" => track.points = content.split_whitespace().map(track_point).collect(),
-                "RMK" => remarks.push(content),
-                _ => track.routes.push(TrackRoute {
-                    kind: field,
-                    route: content,
-                }),
-            }
-        }
-        if !remarks.is_empty() {
-            track.remarks = Some(remarks.join(" "));
-        }
-    }
-
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(ident) = trimmed.strip_prefix("TRACK ") {
-            finish(tracks.last_mut(), &mut fields);
-            let ident = ident.trim_end_matches('.').trim();
-            let mut track = OceanicTrack::new("PACOTS", ident);
-            track.direction = direction.clone();
-            tracks.push(track);
-            continue;
-        }
-        if tracks.is_empty() || trimmed.is_empty() {
-            continue;
-        }
-        match trimmed.split_once(" : ") {
-            Some((field, content)) => fields.push((clean(field), content.to_string())),
-            None => {
-                if let Some((_, content)) = fields.last_mut() {
-                    content.push(' ');
-                    content.push_str(trimmed);
-                }
-            }
-        }
-    }
-    finish(tracks.last_mut(), &mut fields);
-    tracks
-}
-
-/// Parses a Pacific track message: Oakland track definition messages
-/// (`TDM TRK`) or Fukuoka `FLEX ROUTE` blocks.
-///
-/// Oakland messages contain their validity; for Fukuoka messages, the
-/// validity is the one of the NOTAM, passed as `valid_from` and `valid_to`
-/// (ISO 8601).
-pub fn parse_pacots(text: &str, valid_from: Option<&str>, valid_to: Option<&str>) -> Vec<OceanicTrack> {
-    let mut tracks = if text.contains("TDM TRK") {
-        let mut tracks = parse_tdm(text);
-        for track in &mut tracks {
-            track.source = Some("KZAK".to_string());
-        }
-        tracks
-    } else {
-        parse_flex(text)
-    };
-    for track in &mut tracks {
-        if track.valid_from.is_none() {
-            track.valid_from = valid_from.map(str::to_string);
-        }
-        if track.valid_to.is_none() {
-            track.valid_to = valid_to.map(str::to_string);
-        }
-    }
-    tracks
-}
-
 /// ISO 8601 without fractional seconds: `2026-11-04T07:00:00.000Z` →
 /// `2026-11-04T07:00:00Z`
 fn iso(text: &str) -> String {
@@ -466,7 +315,7 @@ struct Notam {
     text: String,
 }
 
-/// Parses NOTAMs (NAT or PACOTS), grouping the parts of NAT messages.
+/// Parses NAT NOTAMs, grouping the parts of each message.
 fn parse_notams(mut notams: Vec<Notam>) -> Vec<OceanicTrack> {
     notams.sort_by(|a, b| (&a.number, a.part).cmp(&(&b.number, b.part)));
     let mut tracks = Vec::new();
@@ -474,36 +323,25 @@ fn parse_notams(mut notams: Vec<Notam>) -> Vec<OceanicTrack> {
     while i < notams.len() {
         let first = &notams[i];
         let mut j = i + 1;
-        let is_nat = first.text.contains("NAT-") || first.text.contains("EAST LVLS");
-        if is_nat {
-            while j < notams.len() && notams[j].number == first.number && first.number.is_some() {
-                j += 1;
-            }
+        while j < notams.len() && notams[j].number == first.number && first.number.is_some() {
+            j += 1;
         }
         let text = notams[i..j]
             .iter()
             .map(|n| n.text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        let mut parsed = if is_nat {
-            let year = first.start.as_deref().and_then(year_of).unwrap_or(1970);
-            parse_nat(&text, year)
-        } else {
-            parse_pacots(&text, first.start.as_deref(), first.end.as_deref())
-        };
+        let year = first.start.as_deref().and_then(year_of).unwrap_or(1970);
+        let mut parsed = parse_nat(&text, year);
         for track in &mut parsed {
             track.notam = first.number.clone();
-            if first.location.is_some() {
-                track.source = first.location.clone();
+            track.source = first.location.clone();
+            // the validity of the NOTAM, with the year
+            if first.start.is_some() {
+                track.valid_from = first.start.clone();
             }
-            // the NOTAM validity is authoritative when present
-            if is_nat {
-                if let Some(start) = &first.start {
-                    track.valid_from = Some(start.clone());
-                }
-                if let Some(end) = &first.end {
-                    track.valid_to = Some(end.clone());
-                }
+            if first.end.is_some() {
+                track.valid_to = first.end.clone();
             }
         }
         tracks.extend(parsed);
@@ -537,39 +375,6 @@ pub fn parse_faa_nat(json: &str) -> Result<Vec<OceanicTrack>, ThrustError> {
                 end: string(item, "end_datetime").map(|s| iso(&s)),
                 part: item.get("part_no").and_then(Value::as_i64).unwrap_or(0),
                 text: string(item, "condition_message")?.replace('\r', ""),
-            })
-        })
-        .collect();
-    Ok(parse_notams(notams))
-}
-
-/// Parses a response of the FAA NOTAM Management Service (NMS) API, in
-/// GeoJSON, with NOTAMs from CZQX, EGGX (NAT), KZAK or RJJJ (PACOTS).
-pub fn parse_nms_notams(json: &str) -> Result<Vec<OceanicTrack>, ThrustError> {
-    let value: Value = serde_json::from_str(json)?;
-    let features = value
-        .pointer("/data/geojson")
-        .or_else(|| value.get("features"))
-        .and_then(Value::as_array)
-        .ok_or_else(|| ThrustError::InvalidData("no NOTAM features found".to_string()))?;
-    let notams = features
-        .iter()
-        .filter_map(|feature| {
-            let notam = feature.pointer("/properties/coreNOTAMData/notam")?;
-            let text = string(notam, "text")?.replace('\r', "");
-            // the part number of NAT messages: NAT-2/3
-            let part = text
-                .split_once("NAT-")
-                .and_then(|(_, rest)| rest.split('/').next())
-                .and_then(|p| p.parse().ok())
-                .unwrap_or(0);
-            Some(Notam {
-                number: string(notam, "number"),
-                location: string(notam, "icaoLocation"),
-                start: string(notam, "effectiveStart").map(|s| iso(&s)),
-                end: string(notam, "effectiveEnd").map(|s| iso(&s)),
-                part,
-                text,
             })
         })
         .collect();
@@ -730,54 +535,5 @@ END OF PART TWO OF TWO PARTS";
         assert_eq!(tracks[0].points[0].latitude, Some(55.0));
         assert_eq!(tracks[0].points[0].longitude, Some(-15.0));
         assert_eq!(tracks[0].points[5].latitude, None);
-    }
-
-    #[test]
-    fn oakland_tdm() {
-        let text = "(TDM TRK H 261103190001 2611031900 2611040800 BAART BARAZ BILLO 30N150W 29N160W \
-            28N170W 27N180E 26N170E 25N160E 24N150E 23N140E TUNTO RTS/KSFO GNNRR BAART KLAX MCKEY \
-            LIBBO BRINY BAART TUNTO R595 SEDKU RCTP TUNTO IGURU VHHH \
-            RMK/TRK H ONLY AVAILABLE TO ACFT LANDING RCTP OR SOUTH )";
-        let tracks = parse_pacots(text, None, None);
-        assert_eq!(tracks.len(), 1);
-        let h = &tracks[0];
-        assert_eq!(h.ident, "H");
-        assert_eq!(h.direction.as_deref(), Some("west"));
-        assert_eq!(h.source.as_deref(), Some("KZAK"));
-        assert_eq!(h.valid_from.as_deref(), Some("2026-11-03T19:00:00Z"));
-        assert_eq!(h.valid_to.as_deref(), Some("2026-11-04T08:00:00Z"));
-        assert_eq!(h.points.len(), 12);
-        assert_eq!(h.points[6].longitude, Some(180.0));
-        assert_eq!(h.routes[0].kind, "RTS");
-        assert_eq!(
-            h.remarks.as_deref(),
-            Some("TRK H ONLY AVAILABLE TO ACFT LANDING RCTP OR SOUTH")
-        );
-    }
-
-    #[test]
-    fn fukuoka_flex() {
-        let text = "EASTBOUND PACOTS TRACKS BETWEEN SOUTHEAST ASIA AND NORTH AMERICA,
-TRACK 14.
-     FLEX ROUTE : EMRON 39N160E 41N170E 43N180E 44N170W 44N160W
-                  43N150W 41N140W 38N130W ALLBE
-RCTP/VHHH ROUTE : MOLKA M750 MUKEP Y891 OVSUN Y893 IGMIS Y57 POROT
-                  OTR11 AVBET OTR9 EMRON
-      NAR ROUTE : ACFT LDG KSFO--ALLBE PIRAT OSI KSFO
-                  ACFT LDG KLAX--ALLBE PIRAT BURGL IRNMN KLAX
-            RMK : TRK 15 NOT AVAILABLE
-                  ATM CENTER TEL:81-92-608-8870";
-        let tracks = parse_pacots(text, Some("2026-11-04T07:00:00Z"), Some("2026-11-04T21:00:00Z"));
-        assert_eq!(tracks.len(), 1);
-        let t = &tracks[0];
-        assert_eq!(t.ident, "14");
-        assert_eq!(t.direction.as_deref(), Some("east"));
-        assert_eq!(t.points.len(), 10);
-        assert_eq!(t.points[9].name, "ALLBE");
-        assert_eq!(t.routes.len(), 2);
-        assert_eq!(t.routes[0].kind, "RCTP/VHHH ROUTE");
-        assert!(t.routes[1].route.ends_with("IRNMN KLAX"));
-        assert_eq!(t.valid_to.as_deref(), Some("2026-11-04T21:00:00Z"));
-        assert!(t.remarks.as_deref().unwrap().starts_with("TRK 15 NOT AVAILABLE"));
     }
 }
