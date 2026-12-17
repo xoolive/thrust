@@ -1,0 +1,27 @@
+[package]
+name = "thrust-ffi"
+description = "Swift (UniFFI) bindings for thrust: AIRAC data of several providers, flight plan routes"
+repository = "https://github.com/xoolive/thrust"
+publish = false
+authors.workspace = true
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["staticlib", "lib"]
+name = "thrust_ffi"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+thrust = { package = "traffic-thrust", path = "../thrust" }
+chrono = "0.4"
+thiserror = "2"
+uniffi = "0.33"

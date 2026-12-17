@@ -1,0 +1,215 @@
+//! Swift bindings (UniFFI) for thrust: a resolver of flight plan routes on
+//! the AIRAC data of several providers (EUROCONTROL, the AIP data set of
+//! China), as the resolver of the traffic library in Python.
+//!
+//! The application says where the data of each provider is; for the date of
+//! a flight, the cycle of each provider is selected, read on first use (then
+//! kept), and the providers are merged, so that a route crossing them is
+//! resolved.
+
+use std::sync::{Arc, RwLock};
+
+use chrono::{DateTime, Utc};
+use thrust::data::eurocontrol::database::{ResolvedPoint, ResolvedRoute, ResolvedRouteSegment};
+use thrust::data::field15::Field15Parser;
+use thrust::data::sources::{AiracSources, SelectedSource};
+
+uniffi::setup_scaffolding!();
+
+/// Why a call failed.
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum ThrustError {
+    /// No data, or data that could not be read.
+    #[error("{0}")]
+    Data(String),
+}
+
+impl From<thrust::error::ThrustError> for ThrustError {
+    fn from(error: thrust::error::ThrustError) -> Self {
+        ThrustError::Data(error.to_string())
+    }
+}
+
+/// The library version.
+#[uniffi::export]
+pub fn version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+/// A point of a route.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct Point {
+    /// The designator (fix, navaid), the ICAO code (airport), or none
+    /// (coordinates).
+    pub name: Option<String>,
+    pub latitude: f64,
+    pub longitude: f64,
+    /// `airport`, `navaid`, `fix` or `coordinates`.
+    pub kind: String,
+}
+
+impl Point {
+    fn from_resolved(point: ResolvedPoint) -> Option<Self> {
+        if matches!(point, ResolvedPoint::None) {
+            return None;
+        }
+        let (name, latitude, longitude, kind) = point_parts(point);
+        Some(Point {
+            name,
+            latitude,
+            longitude,
+            kind: kind.to_string(),
+        })
+    }
+}
+
+/// The name, position and kind of a resolved point.
+fn point_parts(point: ResolvedPoint) -> (Option<String>, f64, f64, &'static str) {
+    match point {
+        ResolvedPoint::AirportHeliport(a) => (Some(a.icao), a.latitude, a.longitude, "airport"),
+        ResolvedPoint::Navaid(n) => (n.name, n.latitude, n.longitude, "navaid"),
+        ResolvedPoint::DesignatedPoint(p) => (Some(p.designator), p.latitude, p.longitude, "fix"),
+        ResolvedPoint::Coordinates { latitude, longitude } => (None, latitude, longitude, "coordinates"),
+        ResolvedPoint::None => (None, 0.0, 0.0, "none"),
+    }
+}
+
+/// A segment of a route: between two points, along an airway or a
+/// procedure (`name`), or direct (no name).
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct Segment {
+    pub start: Point,
+    pub end: Point,
+    pub name: Option<String>,
+}
+
+impl Segment {
+    fn from_resolved(segment: ResolvedRouteSegment) -> Option<Self> {
+        Some(Segment {
+            start: Point::from_resolved(segment.start)?,
+            end: Point::from_resolved(segment.end)?,
+            name: segment.name,
+        })
+    }
+}
+
+/// The data of a provider selected for a date.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct Source {
+    /// `eurocontrol` or `eaipchina`.
+    pub family: String,
+    /// `eurocontrol_aixm` or `eaipchina_aixm`.
+    pub label: String,
+    /// The folder or archive read.
+    pub path: String,
+    pub airac: Option<String>,
+    /// Whether it is the cycle in effect at the date, or the closest one
+    /// available.
+    pub exact: bool,
+}
+
+impl From<SelectedSource> for Source {
+    fn from(source: SelectedSource) -> Self {
+        Source {
+            family: source.family,
+            label: source.label,
+            path: source.path.to_string_lossy().into_owned(),
+            airac: source.airac,
+            exact: source.exact,
+        }
+    }
+}
+
+/// A date given as seconds since 1970 (UTC), or none for the latest data.
+fn date(when: Option<f64>) -> Option<DateTime<Utc>> {
+    when.and_then(|t| DateTime::from_timestamp(t.floor() as i64, 0))
+}
+
+/// Resolves flight plan routes on the AIRAC data of several providers.
+#[derive(uniffi::Object, Default)]
+pub struct Resolver {
+    sources: RwLock<AiracSources>,
+}
+
+#[uniffi::export]
+impl Resolver {
+    #[uniffi::constructor]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// EUROCONTROL AIXM data: a folder of AIXM zip files, or a folder of
+    /// such folders (`AIRAC_2612`), one per cycle.
+    pub fn eurocontrol(&self, path: String) {
+        self.sources.write().expect("lock").set_eurocontrol(path);
+    }
+
+    /// The AIP data set of China: an archive (`CN_AIP-DS_*.zip`), or a folder
+    /// of archives.
+    pub fn eaipchina(&self, path: String) {
+        self.sources.write().expect("lock").set_eaipchina(path);
+    }
+
+    /// The data of each provider for a date (seconds since 1970, UTC), or
+    /// the latest data.
+    pub fn sources(&self, when: Option<f64>) -> Result<Vec<Source>, ThrustError> {
+        let sources = self.sources.read().expect("lock");
+        Ok(sources.select(date(when))?.into_iter().map(Source::from).collect())
+    }
+
+    /// Reads the data for a date ahead of time (it is otherwise read on the
+    /// first route).
+    pub fn load(&self, when: Option<f64>) -> Result<(), ThrustError> {
+        self.sources.read().expect("lock").database(date(when))?;
+        Ok(())
+    }
+
+    /// The segments of a field 15 route (with or without its speed and
+    /// level groups), resolved on the data in effect at `when`. The
+    /// departure and arrival airports select the SID and STAR procedures.
+    /// What the data do not know is left out: a direct segment joins the
+    /// points around it, without name.
+    pub fn parse_route(
+        &self,
+        route: String,
+        origin: Option<String>,
+        destination: Option<String>,
+        when: Option<f64>,
+    ) -> Result<Vec<Segment>, ThrustError> {
+        let database = self.sources.read().expect("lock").database(date(when))?;
+        let elements = Field15Parser::parse(&route);
+        let segments = database.enrich_route_with_airports(elements, origin.as_deref(), destination.as_deref());
+        Ok(segments.into_iter().filter_map(Segment::from_resolved).collect())
+    }
+
+    /// The segments of a SID (`departure`) or a STAR published for an
+    /// airport (or, when not published there, for any airport); empty when
+    /// the data do not have it.
+    pub fn procedure(
+        &self,
+        designator: String,
+        airport: String,
+        departure: bool,
+        when: Option<f64>,
+    ) -> Result<Vec<Segment>, ThrustError> {
+        let database = self.sources.read().expect("lock").database(date(when))?;
+        let routes: Vec<ResolvedRoute> = if departure {
+            database.resolve_sid_routes_at(&designator, Some(&airport))
+        } else {
+            database.resolve_star_routes_at(&designator, Some(&airport))
+        };
+        let name = Some(designator);
+        Ok(routes
+            .into_iter()
+            .next()
+            .map(|route| route.segments)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(Segment::from_resolved)
+            .map(|segment| Segment {
+                name: name.clone(),
+                ..segment
+            })
+            .collect())
+    }
+}
