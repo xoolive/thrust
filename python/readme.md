@@ -14,7 +14,7 @@ backends for `traffic`.
   `AixmAirwaysSource`, `AixmAirspacesSource`, `AiracDatabase`): a directory of
   EUROCONTROL zip files, an archive of the AIP data set of China, or a
   directory of such archives (with an optional `when` to select the cycle).
-  `AiracDatabase` also takes a list of paths, merged to resolve routes that
+  `AiracDatabase.merge()` adds another database, to resolve routes that
   cross several data sets (EUROCONTROL and China).
 - EUROCONTROL DDR source adapters.
 - Time/interval utilities backed by Rust extension functions.

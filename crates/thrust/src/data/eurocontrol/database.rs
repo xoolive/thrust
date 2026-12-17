@@ -44,7 +44,7 @@ use crate::error::ThrustError;
 /// let db = AirwayDatabase::new(Path::new("/path/to/eurocontrol/data"))?;
 /// let exit_points = db.resolve_sid_points("RCKT2");
 /// ```
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct AirwayDatabase {
     pub(crate) airports: HashMap<String, AirportHeliport>,
     pub(crate) navaids: HashMap<String, Navaid>,
