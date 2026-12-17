@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 
+use thrust::data::core::aixm::dataset::parse_aixm_dataset;
+use thrust::data::eaipchina::EaipChinaArchive;
 use thrust::data::eurocontrol::aixm::dataset::parse_aixm_folder_bytes;
 use thrust::data::eurocontrol::ddr::airports::parse_airports_bytes;
 use thrust::data::eurocontrol::ddr::airspaces::{parse_are_bytes, parse_sls_bytes, DdrSectorLayer};
@@ -683,6 +685,22 @@ impl EurocontrolResolver {
         )
     }
 
+    /// A resolver from an archive of the AIP data set of China (AIXM 5.1.1),
+    /// e.g. `CN_AIP-DS_EFF202611251600_AIRAC2612_V0.zip`, as downloaded.
+    #[wasm_bindgen(js_name = fromEaipChinaArchive)]
+    pub fn from_eaipchina_archive(file_name: String, archive: Vec<u8>) -> Result<EurocontrolResolver, JsValue> {
+        let source =
+            EaipChinaArchive::from_bytes(&file_name, archive).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let dataset = parse_aixm_dataset(&source).map_err(|e| JsValue::from_str(&e.to_string()))?;
+
+        Self::build(
+            dataset.airports.into_iter().map(Into::into).collect(),
+            dataset.navaids.into_iter().map(Into::into).collect(),
+            dataset.airways.into_iter().map(Into::into).collect(),
+            Vec::new(),
+        )
+    }
+
     #[wasm_bindgen(js_name = fromDdrFolder)]
     pub fn from_ddr_folder(
         #[wasm_bindgen(unchecked_param_type = "Record<string, string>")] ddr_folder: JsValue,
@@ -964,28 +982,20 @@ impl EurocontrolResolver {
         let expand_airway =
             |airway_name: &str, entry: &WasmPoint, exit: &WasmPoint, segs: &mut Vec<RouteSegment>| -> bool {
                 let key = crate::models::normalize_airway_name(airway_name);
-                let airway = match self
-                    .airway_index
-                    .get(&key)
-                    .and_then(|v| v.first())
-                    .and_then(|i| self.airways.get(*i))
-                {
-                    Some(a) => a,
-                    None => return false,
-                };
-
-                let pts = &airway.points;
-
-                // Find entry and exit positions by name (case-insensitive).
                 let entry_name = entry.name.as_deref().unwrap_or("").to_uppercase();
                 let exit_name = exit.name.as_deref().unwrap_or("").to_uppercase();
 
-                let entry_pos = pts.iter().position(|p| p.code.to_uppercase() == entry_name);
-                let exit_pos = pts.iter().position(|p| p.code.to_uppercase() == exit_name);
-
-                let (from, to) = match (entry_pos, exit_pos) {
-                    (Some(f), Some(t)) => (f, t),
-                    _ => return false, // one or both endpoints not in this airway
+                // An airway may come in several parts (disjoint sections with
+                // the same name, or branches): use the part with both points.
+                let found = self.airway_index.get(&key).into_iter().flatten().find_map(|i| {
+                    let pts = &self.airways.get(*i)?.points;
+                    let from = pts.iter().position(|p| p.code.to_uppercase() == entry_name)?;
+                    let to = pts.iter().position(|p| p.code.to_uppercase() == exit_name)?;
+                    Some((pts, from, to))
+                });
+                let (pts, from, to) = match found {
+                    Some(found) => found,
+                    None => return false, // no part of the airway with both endpoints
                 };
 
                 // Build the slice going forward or backward.

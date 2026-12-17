@@ -2,15 +2,12 @@ use crate::error::ThrustError;
 use quick_xml::name::QName;
 use quick_xml::Reader;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::fs::File;
-use std::io::BufReader;
-use std::path::Path;
-use zip::read::ZipArchive;
 
-use crate::data::eurocontrol::aixm::Node;
+use super::Node;
 
-use super::{find_node, read_text};
+use super::geometry::parse_positions;
+use super::{find_node, read_text, AixmFeature};
+use std::io::BufRead;
 
 /// A published waypoint or fix that is not a navigation aid (navaid).
 ///
@@ -51,26 +48,16 @@ pub struct DesignatedPoint {
     pub r#type: String,
 }
 
-pub fn parse_designated_point_zip_file<P: AsRef<Path>>(
-    path: P,
-) -> Result<HashMap<String, DesignatedPoint>, ThrustError> {
-    let file = File::open(path)?;
-    let mut archive = ZipArchive::new(file)?;
-    let mut points = HashMap::new();
+impl AixmFeature for DesignatedPoint {
+    const FEATURE: &'static str = "DesignatedPoint";
 
-    for i in 0..archive.len() {
-        let file = archive.by_index(i)?;
-        if file.name()?.ends_with(".BASELINE") {
-            let mut reader = Reader::from_reader(BufReader::new(file));
-
-            while let Ok(_nome) = find_node(&mut reader, vec![QName("aixm:DesignatedPoint")], None) {
-                let point = parse_designated_point(&mut reader)?;
-                points.insert(point.identifier.clone(), point);
-            }
-        }
+    fn parse<R: BufRead>(reader: &mut Reader<R>) -> Result<Self, ThrustError> {
+        parse_designated_point(reader)
     }
 
-    Ok(points)
+    fn identifier(&self) -> &str {
+        &self.identifier
+    }
 }
 
 fn parse_designated_point<R: std::io::BufRead>(reader: &mut Reader<R>) -> Result<DesignatedPoint, ThrustError> {
@@ -104,12 +91,10 @@ fn parse_designated_point<R: std::io::BufRead>(reader: &mut Reader<R>) -> Result
             QName("aixm:Point") => {
                 while let Ok(node) = find_node(reader, vec![QName("gml:pos")], Some(name)) {
                     let Node { name, .. } = node;
-                    let coords: Vec<f64> = read_text(reader, name)?
-                        .split_whitespace()
-                        .map(|s| s.parse().unwrap())
-                        .collect();
-                    point.latitude = coords[0];
-                    point.longitude = coords[1];
+                    if let Some(&(lat, lon)) = parse_positions(&read_text(reader, name)?).first() {
+                        point.latitude = lat;
+                        point.longitude = lon;
+                    }
                 }
             }
             _ => (),

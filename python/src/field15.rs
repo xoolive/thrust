@@ -121,10 +121,14 @@ impl From<ResolvedRouteSegment> for Segment {
 
 #[pymethods]
 impl AiracDatabase {
+    /// AIXM data: a directory of EUROCONTROL zip files, an archive of the
+    /// AIP data set of China, or a directory of such archives (the archive
+    /// in effect at `when`, or the latest one).
     #[new]
-    fn new(path: String) -> PyResult<Self> {
-        let database =
-            AirwayDatabase::new(std::path::Path::new(&path)).map_err(|e| PyOSError::new_err(e.to_string()))?;
+    #[pyo3(signature = (path, when=None))]
+    fn new(path: String, when: Option<chrono::DateTime<chrono::Utc>>) -> PyResult<Self> {
+        let source = crate::aixm::open_source(std::path::Path::new(&path), when)?;
+        let database = AirwayDatabase::from_source(source.as_ref()).map_err(|e| PyOSError::new_err(e.to_string()))?;
         Ok(Self { database })
     }
 

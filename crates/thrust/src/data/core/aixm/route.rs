@@ -2,15 +2,11 @@ use crate::error::ThrustError;
 use quick_xml::name::QName;
 use quick_xml::Reader;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::fs::File;
-use std::io::BufReader;
-use std::path::Path;
-use zip::read::ZipArchive;
 
-use crate::data::eurocontrol::aixm::Node;
+use super::Node;
 
-use super::{find_node, read_text};
+use super::{find_node, read_text, AixmFeature};
+use std::io::BufRead;
 
 /// An Airway Traffic Service (ATS) route connecting navigation points.
 ///
@@ -43,27 +39,16 @@ pub struct Route {
     pub multiple_identifier: Option<String>,
 }
 
-/**
- * Parse route data from a ZIP file containing AIXM data.
- */
-pub fn parse_route_zip_file<P: AsRef<Path>>(path: P) -> Result<HashMap<String, Route>, ThrustError> {
-    let file = File::open(path)?;
-    let mut archive = ZipArchive::new(file)?;
-    let mut routes = HashMap::new();
+impl AixmFeature for Route {
+    const FEATURE: &'static str = "Route";
 
-    for i in 0..archive.len() {
-        let file = archive.by_index(i)?;
-        if file.name()?.ends_with(".BASELINE") {
-            let mut reader = Reader::from_reader(BufReader::new(file));
-
-            while let Ok(_node) = find_node(&mut reader, vec![QName("aixm:Route")], None) {
-                let route = parse_route(&mut reader)?;
-                routes.insert(route.identifier.clone(), route);
-            }
-        }
+    fn parse<R: BufRead>(reader: &mut Reader<R>) -> Result<Self, ThrustError> {
+        parse_route(reader)
     }
 
-    Ok(routes)
+    fn identifier(&self) -> &str {
+        &self.identifier
+    }
 }
 
 fn parse_route<R: std::io::BufRead>(reader: &mut Reader<R>) -> Result<Route, ThrustError> {

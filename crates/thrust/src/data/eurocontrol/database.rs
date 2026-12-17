@@ -9,21 +9,21 @@ use geodesy::prelude::*;
 use once_cell::sync::Lazy;
 use serde::Serialize;
 
-use crate::data::field15::{Connector, Field15Element, Modifier, Point};
-use crate::data::{
-    eurocontrol::aixm::{
-        airport_heliport::{parse_airport_heliport_zip_file, AirportHeliport},
-        arrival_leg::{parse_arrival_leg_zip_file, ArrivalLeg},
-        departure_leg::{parse_departure_leg_zip_file, DepartureLeg},
-        designated_point::{parse_designated_point_zip_file, DesignatedPoint},
-        navaid::{parse_navaid_zip_file, Navaid},
-        route::{parse_route_zip_file, Route},
-        route_segment::{parse_route_segment_zip_file, PointReference, RouteSegment},
-        standard_instrument_arrival::{parse_standard_instrument_arrival_zip_file, StandardInstrumentArrival},
-        standard_instrument_departure::{parse_standard_instrument_departure_zip_file, StandardInstrumentDeparture},
-    },
-    field15::{Altitude, Speed},
+use crate::data::core::aixm::{
+    airport_heliport::AirportHeliport,
+    arrival_leg::ArrivalLeg,
+    departure_leg::DepartureLeg,
+    designated_point::DesignatedPoint,
+    navaid::Navaid,
+    open, parse_features, parse_optional_features,
+    route::Route,
+    route_segment::{PointReference, RouteSegment},
+    standard_instrument_arrival::StandardInstrumentArrival,
+    standard_instrument_departure::StandardInstrumentDeparture,
+    AixmSource,
 };
+use crate::data::field15::{Altitude, Speed};
+use crate::data::field15::{Connector, Field15Element, Modifier, Point};
 use crate::error::ThrustError;
 
 /// A compiled EUROCONTROL navigational database for querying routes and procedures.
@@ -46,11 +46,11 @@ use crate::error::ThrustError;
 /// ```
 #[derive(Debug)]
 pub struct AirwayDatabase {
-    airports: HashMap<String, AirportHeliport>,
-    navaids: HashMap<String, Navaid>,
-    designated_points: HashMap<String, DesignatedPoint>,
-    route_segments: HashMap<String, RouteSegment>,
-    routes: HashMap<String, Route>,
+    pub(crate) airports: HashMap<String, AirportHeliport>,
+    pub(crate) navaids: HashMap<String, Navaid>,
+    pub(crate) designated_points: HashMap<String, DesignatedPoint>,
+    pub(crate) route_segments: HashMap<String, RouteSegment>,
+    pub(crate) routes: HashMap<String, Route>,
     arrival_legs: HashMap<String, ArrivalLeg>,
     departure_legs: HashMap<String, DepartureLeg>,
     standard_instrument_arrivals: HashMap<String, StandardInstrumentArrival>,
@@ -58,34 +58,31 @@ pub struct AirwayDatabase {
 }
 
 impl AirwayDatabase {
-    /// Load the airway database from the specified directory path.
+    /// Load the airway database from AIXM data: a directory of EUROCONTROL
+    /// zip files, an archive of the AIP data set of China, or a directory of
+    /// such archives (the latest one).
     pub fn new(path: &path::Path) -> Result<Self, ThrustError> {
+        Self::from_source(open(path, None)?.as_ref())
+    }
+
+    /// Load the airway database from AIXM data in effect at a time (for a
+    /// directory of archives of the AIP data set of China).
+    pub fn at(path: &path::Path, when: chrono::DateTime<chrono::Utc>) -> Result<Self, ThrustError> {
+        Self::from_source(open(path, Some(when))?.as_ref())
+    }
+
+    /// Load the airway database from an AIXM source.
+    pub fn from_source(source: &dyn AixmSource) -> Result<Self, ThrustError> {
         Ok(AirwayDatabase {
-            airports: parse_airport_heliport_zip_file(path.join("AirportHeliport.BASELINE.zip"))?,
-            navaids: parse_navaid_zip_file(path.join("Navaid.BASELINE.zip"))?,
-            designated_points: parse_designated_point_zip_file(path.join("DesignatedPoint.BASELINE.zip"))?,
-            route_segments: parse_route_segment_zip_file(path.join("RouteSegment.BASELINE.zip"))?,
-            routes: parse_route_zip_file(path.join("Route.BASELINE.zip"))?,
-            arrival_legs: if path.join("ArrivalLeg.BASELINE.zip").exists() {
-                parse_arrival_leg_zip_file(path.join("ArrivalLeg.BASELINE.zip"))?
-            } else {
-                HashMap::new()
-            },
-            departure_legs: if path.join("DepartureLeg.BASELINE.zip").exists() {
-                parse_departure_leg_zip_file(path.join("DepartureLeg.BASELINE.zip"))?
-            } else {
-                HashMap::new()
-            },
-            standard_instrument_arrivals: if path.join("StandardInstrumentArrival.BASELINE.zip").exists() {
-                parse_standard_instrument_arrival_zip_file(path.join("StandardInstrumentArrival.BASELINE.zip"))?
-            } else {
-                HashMap::new()
-            },
-            standard_instrument_departures: if path.join("StandardInstrumentDeparture.BASELINE.zip").exists() {
-                parse_standard_instrument_departure_zip_file(path.join("StandardInstrumentDeparture.BASELINE.zip"))?
-            } else {
-                HashMap::new()
-            },
+            airports: parse_features(source)?,
+            navaids: parse_features(source)?,
+            designated_points: parse_features(source)?,
+            route_segments: parse_features(source)?,
+            routes: parse_features(source)?,
+            arrival_legs: parse_optional_features(source)?,
+            departure_legs: parse_optional_features(source)?,
+            standard_instrument_arrivals: parse_optional_features(source)?,
+            standard_instrument_departures: parse_optional_features(source)?,
         })
     }
 

@@ -1,23 +1,14 @@
 use std::collections::HashMap;
-use std::io::{BufReader, Cursor, Read};
-use std::path::Path;
 
 use quick_xml::name::QName;
-use quick_xml::Reader;
 use serde::{Deserialize, Serialize};
-use zip::read::ZipArchive;
 
 use crate::error::ThrustError;
 
-use super::{find_node, read_text};
+use super::{find_node, read_text, xml_reader, AixmSource};
 
-const AIXM_REQUIRED_FILES: [&str; 5] = [
-    "AirportHeliport.BASELINE.zip",
-    "Navaid.BASELINE.zip",
-    "DesignatedPoint.BASELINE.zip",
-    "Route.BASELINE.zip",
-    "RouteSegment.BASELINE.zip",
-];
+/// The feature types needed to build a data set.
+pub const AIXM_REQUIRED_FEATURES: [&str; 5] = ["AirportHeliport", "Navaid", "DesignatedPoint", "Route", "RouteSegment"];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AirportRecord {
@@ -73,58 +64,22 @@ pub struct AixmDataset {
 type PointRefIndex = HashMap<String, AirwayPointRecord>;
 type NavpointsWithRefIndex = (Vec<NavpointRecord>, PointRefIndex);
 
-pub fn parse_aixm_folder_path<P: AsRef<Path>>(path: P) -> Result<AixmDataset, ThrustError> {
-    let base = path.as_ref();
-    let mut files: HashMap<String, Vec<u8>> = HashMap::new();
-
-    for name in AIXM_REQUIRED_FILES {
-        let bytes = std::fs::read(base.join(name))?;
-        files.insert(name.to_string(), bytes);
-    }
-
-    parse_aixm_folder_bytes(&files)
-}
-
-pub fn parse_aixm_folder_bytes(files: &HashMap<String, Vec<u8>>) -> Result<AixmDataset, ThrustError> {
-    for name in AIXM_REQUIRED_FILES {
-        if !files.contains_key(name) {
-            return Err(ThrustError::MissingField(format!(
-                "missing AIXM file '{name}' in dataset payload"
-            )));
+/// The airports, navigation points and airways of an AIXM source.
+pub fn parse_aixm_dataset(source: &dyn AixmSource) -> Result<AixmDataset, ThrustError> {
+    for feature in AIXM_REQUIRED_FEATURES {
+        if !source.has(feature) {
+            return Err(ThrustError::MissingField(format!("missing AIXM features '{feature}'")));
         }
     }
-
-    let airports = parse_aixm_airports(
-        files
-            .get("AirportHeliport.BASELINE.zip")
-            .ok_or_else(|| ThrustError::MissingField("missing AirportHeliport.BASELINE.zip".to_string()))?,
-    )?;
-
-    let (designated_points, designated_points_by_id) = parse_aixm_designated_points(
-        files
-            .get("DesignatedPoint.BASELINE.zip")
-            .ok_or_else(|| ThrustError::MissingField("missing DesignatedPoint.BASELINE.zip".to_string()))?,
-    )?;
-
-    let (mut navaids, navaids_by_id) = parse_aixm_navaids(
-        files
-            .get("Navaid.BASELINE.zip")
-            .ok_or_else(|| ThrustError::MissingField("missing Navaid.BASELINE.zip".to_string()))?,
-    )?;
+    let airports = parse_aixm_airports(source)?;
+    let (designated_points, designated_points_by_id) = parse_aixm_designated_points(source)?;
+    let (mut navaids, navaids_by_id) = parse_aixm_navaids(source)?;
 
     navaids.extend(designated_points);
     let mut point_refs = designated_points_by_id;
     point_refs.extend(navaids_by_id);
 
-    let airways = parse_aixm_airways(
-        files
-            .get("Route.BASELINE.zip")
-            .ok_or_else(|| ThrustError::MissingField("missing Route.BASELINE.zip".to_string()))?,
-        files
-            .get("RouteSegment.BASELINE.zip")
-            .ok_or_else(|| ThrustError::MissingField("missing RouteSegment.BASELINE.zip".to_string()))?,
-        &point_refs,
-    )?;
+    let airways = parse_aixm_airways(source, &point_refs)?;
 
     Ok(AixmDataset {
         airports,
@@ -133,28 +88,10 @@ pub fn parse_aixm_folder_bytes(files: &HashMap<String, Vec<u8>>) -> Result<AixmD
     })
 }
 
-fn read_baseline_xml_documents(zip_bytes: &[u8]) -> Result<Vec<String>, ThrustError> {
-    let cursor = Cursor::new(zip_bytes);
-    let mut archive = ZipArchive::new(cursor)?;
-    let mut xmls = Vec::new();
-    for i in 0..archive.len() {
-        let mut file = archive.by_index(i)?;
-        if !file.name()?.ends_with(".BASELINE") {
-            continue;
-        }
-        let mut xml = String::new();
-        file.read_to_string(&mut xml)?;
-        if !xml.is_empty() {
-            xmls.push(xml);
-        }
-    }
-    Ok(xmls)
-}
-
-fn parse_aixm_airports(zip_bytes: &[u8]) -> Result<Vec<AirportRecord>, ThrustError> {
+fn parse_aixm_airports(source: &dyn AixmSource) -> Result<Vec<AirportRecord>, ThrustError> {
     let mut out = Vec::new();
-    for xml in read_baseline_xml_documents(zip_bytes)? {
-        let mut reader = Reader::from_reader(BufReader::new(Cursor::new(xml.into_bytes())));
+    source.read("AirportHeliport", &mut |document| {
+        let mut reader = xml_reader(document);
         while find_node(&mut reader, vec![QName("aixm:AirportHeliport")], None).is_ok() {
             let mut icao = String::new();
             let mut iata = None;
@@ -203,7 +140,7 @@ fn parse_aixm_airports(zip_bytes: &[u8]) -> Result<Vec<AirportRecord>, ThrustErr
                     latitude,
                     longitude,
                     region: None,
-                    source: "eurocontrol_aixm".to_string(),
+                    source: source.label().to_string(),
                 });
                 if let Some(iata_code) = iata {
                     out.push(AirportRecord {
@@ -214,20 +151,21 @@ fn parse_aixm_airports(zip_bytes: &[u8]) -> Result<Vec<AirportRecord>, ThrustErr
                         latitude,
                         longitude,
                         region: None,
-                        source: "eurocontrol_aixm".to_string(),
+                        source: source.label().to_string(),
                     });
                 }
             }
         }
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 
-fn parse_aixm_designated_points(zip_bytes: &[u8]) -> Result<NavpointsWithRefIndex, ThrustError> {
+fn parse_aixm_designated_points(source: &dyn AixmSource) -> Result<NavpointsWithRefIndex, ThrustError> {
     let mut out = Vec::new();
     let mut by_id: HashMap<String, AirwayPointRecord> = HashMap::new();
-    for xml in read_baseline_xml_documents(zip_bytes)? {
-        let mut reader = Reader::from_reader(BufReader::new(Cursor::new(xml.into_bytes())));
+    source.read("DesignatedPoint", &mut |document| {
+        let mut reader = xml_reader(document);
         while find_node(&mut reader, vec![QName("aixm:DesignatedPoint")], None).is_ok() {
             let mut identifier = String::new();
             let mut designator = String::new();
@@ -280,7 +218,7 @@ fn parse_aixm_designated_points(zip_bytes: &[u8]) -> Result<NavpointsWithRefInde
                     frequency: None,
                     point_type,
                     region: None,
-                    source: "eurocontrol_aixm".to_string(),
+                    source: source.label().to_string(),
                 });
                 if !identifier.is_empty() {
                     by_id.insert(
@@ -296,15 +234,16 @@ fn parse_aixm_designated_points(zip_bytes: &[u8]) -> Result<NavpointsWithRefInde
                 }
             }
         }
-    }
+        Ok(())
+    })?;
     Ok((out, by_id))
 }
 
-fn parse_aixm_navaids(zip_bytes: &[u8]) -> Result<NavpointsWithRefIndex, ThrustError> {
+fn parse_aixm_navaids(source: &dyn AixmSource) -> Result<NavpointsWithRefIndex, ThrustError> {
     let mut out = Vec::new();
     let mut by_id: HashMap<String, AirwayPointRecord> = HashMap::new();
-    for xml in read_baseline_xml_documents(zip_bytes)? {
-        let mut reader = Reader::from_reader(BufReader::new(Cursor::new(xml.into_bytes())));
+    source.read("Navaid", &mut |document| {
+        let mut reader = xml_reader(document);
         while find_node(&mut reader, vec![QName("aixm:Navaid")], None).is_ok() {
             let mut identifier = String::new();
             let mut designator = None;
@@ -357,7 +296,7 @@ fn parse_aixm_navaids(zip_bytes: &[u8]) -> Result<NavpointsWithRefIndex, ThrustE
                     frequency: None,
                     point_type,
                     region: None,
-                    source: "eurocontrol_aixm".to_string(),
+                    source: source.label().to_string(),
                 });
                 if !identifier.is_empty() {
                     by_id.insert(
@@ -373,18 +312,18 @@ fn parse_aixm_navaids(zip_bytes: &[u8]) -> Result<NavpointsWithRefIndex, ThrustE
                 }
             }
         }
-    }
+        Ok(())
+    })?;
     Ok((out, by_id))
 }
 
 fn parse_aixm_airways(
-    route_zip_bytes: &[u8],
-    route_segment_zip_bytes: &[u8],
+    source: &dyn AixmSource,
     points_by_id: &HashMap<String, AirwayPointRecord>,
 ) -> Result<Vec<AirwayRecord>, ThrustError> {
     let mut route_name_by_id: HashMap<String, String> = HashMap::new();
-    for xml in read_baseline_xml_documents(route_zip_bytes)? {
-        let mut reader = Reader::from_reader(BufReader::new(Cursor::new(xml.into_bytes())));
+    source.read("Route", &mut |document| {
+        let mut reader = xml_reader(document);
         while find_node(&mut reader, vec![QName("aixm:Route")], None).is_ok() {
             let mut identifier = String::new();
             let mut prefix = String::new();
@@ -415,11 +354,12 @@ fn parse_aixm_airways(
                 route_name_by_id.insert(identifier, format!("{prefix}{second}{number}{multiple}").to_uppercase());
             }
         }
-    }
+        Ok(())
+    })?;
 
-    let mut grouped: HashMap<String, Vec<AirwayPointRecord>> = HashMap::new();
-    for xml in read_baseline_xml_documents(route_segment_zip_bytes)? {
-        let mut reader = Reader::from_reader(BufReader::new(Cursor::new(xml.into_bytes())));
+    let mut grouped: HashMap<String, Vec<(AirwayPointRecord, AirwayPointRecord)>> = HashMap::new();
+    source.read("RouteSegment", &mut |document| {
+        let mut reader = xml_reader(document);
         while find_node(&mut reader, vec![QName("aixm:RouteSegment")], None).is_ok() {
             let mut route_id: Option<String> = None;
             let mut start_id: Option<String> = None;
@@ -490,76 +430,157 @@ fn parse_aixm_airways(
                 continue;
             };
 
-            let entry = grouped.entry(route_name).or_default();
-            if entry.last().map(|x| x.code.as_str()) != Some(start.code.as_str()) {
-                entry.push(start);
-            }
-            if entry.last().map(|x| x.code.as_str()) != Some(end.code.as_str()) {
-                entry.push(end);
-            }
+            grouped.entry(route_name).or_default().push((start, end));
+        }
+        Ok(())
+    })?;
+
+    let mut airways = Vec::new();
+    for (name, segments) in grouped {
+        for points in chain(segments) {
+            airways.push(AirwayRecord {
+                name: name.clone(),
+                source: source.label().to_string(),
+                route_class: None,
+                points,
+            });
         }
     }
+    Ok(airways)
+}
 
-    Ok(grouped
-        .into_iter()
-        .map(|(name, points)| AirwayRecord {
-            name,
-            source: "eurocontrol_aixm".to_string(),
-            route_class: None,
-            points,
-        })
-        .collect())
+/// The points of an airway, in order, from its segments in any order: each
+/// segment is used once, in sequences of points walked from the ends of the
+/// airway (a point where the airway forks starts or ends several sequences).
+fn chain(segments: Vec<(AirwayPointRecord, AirwayPointRecord)>) -> Vec<Vec<AirwayPointRecord>> {
+    let mut points: HashMap<String, AirwayPointRecord> = HashMap::new();
+    let mut order: Vec<String> = Vec::new(); // first appearance, for stable output
+    let mut edges: Vec<(String, String)> = Vec::new();
+    let mut incident: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut known = std::collections::HashSet::new();
+    for (start, end) in segments {
+        if start.code == end.code {
+            continue;
+        }
+        let key = if start.code < end.code {
+            (start.code.clone(), end.code.clone())
+        } else {
+            (end.code.clone(), start.code.clone())
+        };
+        if !known.insert(key) {
+            continue;
+        }
+        for point in [&start, &end] {
+            if !points.contains_key(&point.code) {
+                order.push(point.code.clone());
+                points.insert(point.code.clone(), point.clone());
+            }
+            incident.entry(point.code.clone()).or_default().push(edges.len());
+        }
+        edges.push((start.code.clone(), end.code.clone()));
+    }
+
+    let mut used = vec![false; edges.len()];
+    let mut parts = Vec::new();
+    // first from the ends (a single segment), then from any point left
+    let ends = order.iter().filter(|code| incident[*code].len() == 1);
+    for start in ends.chain(order.iter()) {
+        while let Some(&first) = incident[start].iter().find(|&&e| !used[e]) {
+            let mut part = vec![points[start].clone()];
+            let mut current = start.clone();
+            let mut edge = Some(first);
+            while let Some(e) = edge {
+                used[e] = true;
+                let (a, b) = &edges[e];
+                current = if a == &current { b.clone() } else { a.clone() };
+                part.push(points[&current].clone());
+                edge = incident[&current].iter().find(|&&e| !used[e]).copied();
+            }
+            parts.push(part);
+        }
+    }
+    parts
 }
 
 #[cfg(test)]
-mod zip_tests {
-    use super::read_baseline_xml_documents;
-    use crate::error::ThrustError;
-    use std::io::{Cursor, Write};
-    use zip::{write::SimpleFileOptions, ZipWriter};
+mod tests {
+    use super::*;
 
-    fn archive(entries: &[(&str, &str)]) -> Vec<u8> {
-        let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
-        for (name, content) in entries {
-            writer.start_file(*name, SimpleFileOptions::default()).unwrap();
-            writer.write_all(content.as_bytes()).unwrap();
+    fn point(code: &str) -> AirwayPointRecord {
+        AirwayPointRecord {
+            code: code.to_string(),
+            raw_code: code.to_string(),
+            kind: "fix".to_string(),
+            latitude: 0.0,
+            longitude: 0.0,
         }
-        writer.finish().unwrap().into_inner()
+    }
+
+    fn codes(parts: &[Vec<AirwayPointRecord>]) -> Vec<Vec<&str>> {
+        parts
+            .iter()
+            .map(|p| p.iter().map(|x| x.code.as_str()).collect())
+            .collect()
     }
 
     #[test]
-    fn reads_only_nonempty_baseline_documents_with_unicode_paths() {
-        let bytes = archive(&[
-            ("répertoire/AirportHeliport.BASELINE", "<airport/>"),
-            ("Route.BASELINE", "<route/>"),
-            ("Empty.BASELINE", ""),
-            ("readme.txt", "not XML"),
-        ]);
-        assert_eq!(read_baseline_xml_documents(&bytes).unwrap(), ["<airport/>", "<route/>"]);
+    fn chain_segments_in_any_order() {
+        let segments = vec![
+            (point("C"), point("D")),
+            (point("A"), point("B")),
+            (point("B"), point("C")),
+        ];
+        let chained = chain(segments);
+        let parts = codes(&chained);
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0] == ["D", "C", "B", "A"] || parts[0] == ["A", "B", "C", "D"]);
     }
 
     #[test]
-    fn reads_baseline_document_with_legacy_cp437_filename() {
-        let mut bytes = archive(&[("x.BASELINE", "<legacy/>")]);
-        // Both ZIP headers contain the filename. CP437 byte 0x82 decodes to é
-        // and makes zip 9 return an owned name rather than a borrowed UTF-8 name.
-        let positions: Vec<_> = bytes
-            .windows(b"x.BASELINE".len())
-            .enumerate()
-            .filter_map(|(index, name)| (name == b"x.BASELINE").then_some(index))
+    fn chain_forks_use_each_segment_once() {
+        // A - B - C, with a branch B - X
+        let segments = vec![
+            (point("B"), point("X")),
+            (point("A"), point("B")),
+            (point("B"), point("C")),
+        ];
+        let parts = chain(segments);
+        let mut pairs: Vec<(String, String)> = parts
+            .iter()
+            .flat_map(|p| p.windows(2))
+            .map(|w| {
+                let (a, b) = (w[0].code.clone(), w[1].code.clone());
+                if a < b {
+                    (a, b)
+                } else {
+                    (b, a)
+                }
+            })
             .collect();
-        assert_eq!(positions.len(), 2);
-        for position in positions {
-            bytes[position] = 0x82;
-        }
-        assert_eq!(read_baseline_xml_documents(&bytes).unwrap(), ["<legacy/>"]);
+        pairs.sort();
+        let expected: Vec<(String, String)> = [("A", "B"), ("B", "C"), ("B", "X")]
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect();
+        assert_eq!(pairs, expected);
+        assert_eq!(parts.len(), 2);
     }
 
     #[test]
-    fn propagates_invalid_archive_errors() {
-        assert!(matches!(
-            read_baseline_xml_documents(b"not a zip archive"),
-            Err(ThrustError::ZipError(_))
-        ));
+    fn chain_disjoint_parts() {
+        let segments = vec![
+            (point("A"), point("B")),
+            (point("X"), point("Y")),
+            (point("B"), point("C")),
+        ];
+        let chained = chain(segments);
+        let mut parts = codes(&chained);
+        parts.iter_mut().for_each(|p| {
+            if p[0] > p[p.len() - 1] {
+                p.reverse()
+            }
+        });
+        parts.sort();
+        assert_eq!(parts, vec![vec!["A", "B", "C"], vec!["X", "Y"]]);
     }
 }

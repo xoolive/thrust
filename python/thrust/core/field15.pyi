@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Any
 
 class Point:
@@ -15,7 +16,10 @@ class Segment:
     def to_dict(self) -> dict[str, Any]: ...
 
 class AiracDatabase:
-    def __init__(self, path: str) -> None: ...
+    def __init__(self, path: str, when: None | datetime = None) -> None:
+        """AIXM data: a directory of EUROCONTROL zip files, an archive of
+        the AIP data set of China, or a directory of such archives (the
+        archive in effect at `when`, or the latest one)."""
     def enrich_route(
         self,
         route: str,

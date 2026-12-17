@@ -2,16 +2,12 @@ use crate::error::ThrustError;
 use quick_xml::name::QName;
 use quick_xml::Reader;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::fs::File;
-use std::io::BufReader;
-use std::path::Path;
-use zip::read::ZipArchive;
 
-use crate::data::eurocontrol::aixm::route_segment::PointReference;
-use crate::data::eurocontrol::aixm::Node;
+use super::route_segment::PointReference;
+use super::Node;
 
-use super::{find_node, read_text};
+use super::{find_node, read_text, AixmFeature};
+use std::io::BufRead;
 
 /// A single segment of a Standard Instrument Departure (SID) procedure.
 ///
@@ -42,24 +38,16 @@ pub struct DepartureLeg {
     pub end: PointReference,
 }
 
-pub fn parse_departure_leg_zip_file<P: AsRef<Path>>(path: P) -> Result<HashMap<String, DepartureLeg>, ThrustError> {
-    let file = File::open(path)?;
-    let mut archive = ZipArchive::new(file)?;
-    let mut legs = HashMap::new();
+impl AixmFeature for DepartureLeg {
+    const FEATURE: &'static str = "DepartureLeg";
 
-    for i in 0..archive.len() {
-        let file = archive.by_index(i)?;
-        if file.name()?.ends_with(".BASELINE") {
-            let mut reader = Reader::from_reader(BufReader::new(file));
-
-            while let Ok(_node) = find_node(&mut reader, vec![QName("aixm:DepartureLeg")], None) {
-                let leg = parse_departure_leg(&mut reader)?;
-                legs.insert(leg.identifier.clone(), leg);
-            }
-        }
+    fn parse<R: BufRead>(reader: &mut Reader<R>) -> Result<Self, ThrustError> {
+        parse_departure_leg(reader)
     }
 
-    Ok(legs)
+    fn identifier(&self) -> &str {
+        &self.identifier
+    }
 }
 
 fn parse_departure_leg<R: std::io::BufRead>(reader: &mut Reader<R>) -> Result<DepartureLeg, ThrustError> {

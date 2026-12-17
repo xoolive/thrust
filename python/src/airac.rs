@@ -35,5 +35,6 @@ pub fn init(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     m.add_function(wrap_pyfunction!(airac_code_from_date, &m)?)?;
     m.add_function(wrap_pyfunction!(effective_date_from_airac_code, &m)?)?;
     m.add_function(wrap_pyfunction!(airac_interval, &m)?)?;
+    m.add_function(wrap_pyfunction!(crate::aixm::aixm_archives, &m)?)?;
     Ok(m)
 }

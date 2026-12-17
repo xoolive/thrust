@@ -125,20 +125,26 @@ fn route_to_record(route: ResolvedRoute, source: &str) -> AirwayRecord {
 #[pyclass]
 pub struct AixmAirwaysSource {
     database: AirwayDatabase,
+    label: String,
 }
 
 #[pymethods]
 impl AixmAirwaysSource {
     #[new]
-    fn new(path: PathBuf) -> PyResult<Self> {
-        let database = AirwayDatabase::new(&path).map_err(|e| PyOSError::new_err(e.to_string()))?;
-        Ok(Self { database })
+    #[pyo3(signature = (path, when=None))]
+    fn new(path: PathBuf, when: Option<chrono::DateTime<chrono::Utc>>) -> PyResult<Self> {
+        let source = crate::aixm::open_source(&path, when)?;
+        let database = AirwayDatabase::from_source(source.as_ref()).map_err(|e| PyOSError::new_err(e.to_string()))?;
+        Ok(Self {
+            database,
+            label: source.label().to_string(),
+        })
     }
 
     fn resolve_airway(&self, name: String) -> Vec<AirwayRecord> {
         ResolvedRoute::lookup(&name, &self.database)
             .into_iter()
-            .map(|route| route_to_record(route, "eurocontrol_aixm"))
+            .map(|route| route_to_record(route, &self.label))
             .collect()
     }
 

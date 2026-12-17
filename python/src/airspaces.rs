@@ -1,7 +1,7 @@
 use pyo3::{exceptions::PyOSError, prelude::*, types::PyDict};
 use serde_json::Value;
 use std::path::PathBuf;
-use thrust::data::eurocontrol::aixm::airspace::parse_airspace_zip_file;
+use thrust::data::core::aixm::airspace::{parse_airspaces, AirspaceVolume};
 use thrust::data::eurocontrol::ddr::airspaces::{parse_fra_layers_path, parse_sector_layers_path, DdrSectorLayer};
 use thrust::data::faa::arcgis::{
     parse_faa_airspace_boundary, parse_faa_class_airspace, parse_faa_prohibited_airspace, parse_faa_route_airspace,
@@ -51,10 +51,13 @@ pub struct AixmAirspacesSource {
 
 #[pymethods]
 impl AixmAirspacesSource {
+    /// The airspaces of AIXM data (see `AixmAirportsSource`), with limits
+    /// in flight levels.
     #[new]
-    fn new(path: PathBuf) -> PyResult<Self> {
-        let zip_path = path.join("Airspace.BASELINE.zip");
-        let parsed = parse_airspace_zip_file(zip_path).map_err(|e| PyOSError::new_err(e.to_string()))?;
+    #[pyo3(signature = (path, when=None))]
+    fn new(path: PathBuf, when: Option<chrono::DateTime<chrono::Utc>>) -> PyResult<Self> {
+        let source = crate::aixm::open_source(&path, when)?;
+        let parsed = parse_airspaces(source.as_ref()).map_err(|e| PyOSError::new_err(e.to_string()))?;
 
         let mut airspaces = Vec::new();
         for (_id, airspace) in parsed {
@@ -76,10 +79,16 @@ impl AixmAirspacesSource {
                     designator: designator.clone(),
                     name: airspace.name.clone(),
                     type_: airspace.type_.clone(),
-                    lower: volume.lower_limit.and_then(|v| v.parse::<f64>().ok()),
-                    upper: volume.upper_limit.and_then(|v| v.parse::<f64>().ok()),
+                    lower: AirspaceVolume::flight_level(
+                        volume.lower_limit.as_deref(),
+                        volume.lower_limit_uom.as_deref(),
+                    ),
+                    upper: AirspaceVolume::flight_level(
+                        volume.upper_limit.as_deref(),
+                        volume.upper_limit_uom.as_deref(),
+                    ),
                     coordinates,
-                    source: "eurocontrol_aixm".to_string(),
+                    source: source.label().to_string(),
                 });
             }
         }
@@ -115,7 +124,7 @@ pub struct AixmFraAirspacesSource {
 impl AixmFraAirspacesSource {
     #[new]
     fn new(path: PathBuf) -> PyResult<Self> {
-        let base = AixmAirspacesSource::new(path)?;
+        let base = AixmAirspacesSource::new(path, None)?;
         let airspaces = base
             .airspaces
             .into_iter()

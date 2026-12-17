@@ -2,14 +2,12 @@ use crate::error::ThrustError;
 use quick_xml::name::QName;
 use quick_xml::Reader;
 use serde::{Deserialize, Serialize};
-use std::io::BufReader;
-use std::path::Path;
-use std::{collections::HashMap, fs::File};
-use zip::read::ZipArchive;
 
-use crate::data::eurocontrol::aixm::Node;
+use super::Node;
 
-use super::{find_node, read_text};
+use super::geometry::parse_positions;
+use super::{find_node, read_text, AixmFeature};
+use std::io::BufRead;
 
 /// A radio navigation aid (VOR, NDB, DME, etc.) as defined in AIXM.
 ///
@@ -51,24 +49,16 @@ pub struct Navaid {
     pub description: Option<String>,
 }
 
-pub fn parse_navaid_zip_file<P: AsRef<Path>>(path: P) -> Result<HashMap<String, Navaid>, ThrustError> {
-    let file = File::open(path)?;
-    let mut archive = ZipArchive::new(file)?;
-    let mut navaids = HashMap::new();
+impl AixmFeature for Navaid {
+    const FEATURE: &'static str = "Navaid";
 
-    for i in 0..archive.len() {
-        let file = archive.by_index(i)?;
-        if file.name()?.ends_with(".BASELINE") {
-            let mut reader = Reader::from_reader(BufReader::new(file));
-
-            while let Ok(_node) = find_node(&mut reader, vec![QName("aixm:Navaid")], None) {
-                let navaid = parse_navaid(&mut reader)?;
-                navaids.insert(navaid.identifier.clone(), navaid);
-            }
-        }
+    fn parse<R: BufRead>(reader: &mut Reader<R>) -> Result<Self, ThrustError> {
+        parse_navaid(reader)
     }
 
-    Ok(navaids)
+    fn identifier(&self) -> &str {
+        &self.identifier
+    }
 }
 
 fn parse_navaid<R: std::io::BufRead>(reader: &mut Reader<R>) -> Result<Navaid, ThrustError> {
@@ -102,12 +92,10 @@ fn parse_navaid<R: std::io::BufRead>(reader: &mut Reader<R>) -> Result<Navaid, T
             QName("aixm:ElevatedPoint") => {
                 while let Ok(node) = find_node(reader, vec![QName("gml:pos")], Some(name)) {
                     let Node { name, .. } = node;
-                    let coords: Vec<f64> = read_text(reader, name)?
-                        .split_whitespace()
-                        .map(|s| s.parse().unwrap())
-                        .collect();
-                    navaid.latitude = coords[0];
-                    navaid.longitude = coords[1];
+                    if let Some(&(lat, lon)) = parse_positions(&read_text(reader, name)?).first() {
+                        navaid.latitude = lat;
+                        navaid.longitude = lon;
+                    }
                 }
             }
             _ => (),

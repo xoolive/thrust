@@ -2,7 +2,7 @@ use pyo3::{exceptions::PyOSError, prelude::*, types::PyDict};
 use serde_json::Value;
 use std::fs::File;
 use std::path::PathBuf;
-use thrust::data::eurocontrol::aixm::dataset::parse_aixm_folder_path;
+use thrust::data::core::aixm::dataset::parse_aixm_dataset;
 use thrust::data::eurocontrol::ddr::navpoints::parse_navpoints_path;
 use thrust::data::faa::nasr::parse_field15_data_from_nasr_zip;
 
@@ -61,8 +61,10 @@ pub struct AixmNavpointsSource {
 #[pymethods]
 impl AixmNavpointsSource {
     #[new]
-    fn new(path: PathBuf) -> PyResult<Self> {
-        let points = parse_aixm_folder_path(path)
+    #[pyo3(signature = (path, when=None))]
+    fn new(path: PathBuf, when: Option<chrono::DateTime<chrono::Utc>>) -> PyResult<Self> {
+        let source = crate::aixm::open_source(&path, when)?;
+        let points = parse_aixm_dataset(source.as_ref())
             .map_err(|e| PyOSError::new_err(e.to_string()))?
             .navaids
             .into_iter()
