@@ -119,16 +119,37 @@ impl From<ResolvedRouteSegment> for Segment {
     }
 }
 
+/// One path, or several to merge.
+#[derive(FromPyObject)]
+enum PathOrPaths {
+    One(String),
+    Many(Vec<String>),
+}
+
 #[pymethods]
 impl AiracDatabase {
     /// AIXM data: a directory of EUROCONTROL zip files, an archive of the
     /// AIP data set of China, or a directory of such archives (the archive
-    /// in effect at `when`, or the latest one).
+    /// in effect at `when`, or the latest one). Several paths are merged, in
+    /// order: points of the same name a few kilometres apart are taken as one,
+    /// so that a route crossing both data sets is resolved.
     #[new]
     #[pyo3(signature = (path, when=None))]
-    fn new(path: String, when: Option<chrono::DateTime<chrono::Utc>>) -> PyResult<Self> {
-        let source = crate::aixm::open_source(std::path::Path::new(&path), when)?;
-        let database = AirwayDatabase::from_source(source.as_ref()).map_err(|e| PyOSError::new_err(e.to_string()))?;
+    fn new(path: PathOrPaths, when: Option<chrono::DateTime<chrono::Utc>>) -> PyResult<Self> {
+        let paths = match path {
+            PathOrPaths::One(path) => vec![path],
+            PathOrPaths::Many(paths) => paths,
+        };
+        let mut database: Option<AirwayDatabase> = None;
+        for path in paths {
+            let source = crate::aixm::open_source(std::path::Path::new(&path), when)?;
+            let other = AirwayDatabase::from_source(source.as_ref()).map_err(|e| PyOSError::new_err(e.to_string()))?;
+            match database.as_mut() {
+                Some(database) => database.merge(other),
+                None => database = Some(other),
+            }
+        }
+        let database = database.ok_or_else(|| PyValueError::new_err("no AIXM path given"))?;
         Ok(Self { database })
     }
 

@@ -86,6 +86,111 @@ impl AirwayDatabase {
         })
     }
 
+    /// Add the features of another database: another AIXM data set, such as
+    /// the AIP data set of China next to EUROCONTROL's. A point of `other`
+    /// (designated point, navaid, airport) with the name of a point already
+    /// here, less than [`SAME_POINT`](Self::SAME_POINT) metres away, is taken
+    /// as that point, so that the airways of both data sets meet there.
+    pub fn merge(&mut self, other: AirwayDatabase) {
+        let mut known: HashMap<String, Vec<(PointReference, f64, f64)>> = HashMap::new();
+        for (id, point) in &self.designated_points {
+            known.entry(point.designator.trim().to_uppercase()).or_default().push((
+                PointReference::DesignatedPoint(id.clone()),
+                point.latitude,
+                point.longitude,
+            ));
+        }
+        for (id, navaid) in &self.navaids {
+            if let Some(name) = &navaid.name {
+                known.entry(name.trim().to_uppercase()).or_default().push((
+                    PointReference::Navaid(id.clone()),
+                    navaid.latitude,
+                    navaid.longitude,
+                ));
+            }
+        }
+        for (id, airport) in &self.airports {
+            known.entry(airport.icao.trim().to_uppercase()).or_default().push((
+                PointReference::AirportHeliport(id.clone()),
+                airport.latitude,
+                airport.longitude,
+            ));
+        }
+        let same = |name: &str, latitude: f64, longitude: f64| {
+            known.get(&name.trim().to_uppercase()).and_then(|points| {
+                points
+                    .iter()
+                    .find(|(_, lat, lon)| haversine(latitude, longitude, *lat, *lon) < Self::SAME_POINT)
+                    .map(|(reference, _, _)| reference.clone())
+            })
+        };
+
+        let mut alias: HashMap<String, PointReference> = HashMap::new();
+        for (id, point) in other.designated_points {
+            match same(&point.designator, point.latitude, point.longitude) {
+                Some(reference) => _ = alias.insert(id, reference),
+                None => _ = self.designated_points.insert(id, point),
+            }
+        }
+        for (id, navaid) in other.navaids {
+            let found = navaid
+                .name
+                .as_deref()
+                .and_then(|name| same(name, navaid.latitude, navaid.longitude));
+            match found {
+                Some(reference) => _ = alias.insert(id, reference),
+                None => _ = self.navaids.insert(id, navaid),
+            }
+        }
+        for (id, airport) in other.airports {
+            match same(&airport.icao, airport.latitude, airport.longitude) {
+                Some(reference) => _ = alias.insert(id, reference),
+                None => _ = self.airports.insert(id, airport),
+            }
+        }
+
+        let point = |reference: PointReference| match &reference {
+            PointReference::DesignatedPoint(id) | PointReference::Navaid(id) | PointReference::AirportHeliport(id) => {
+                alias.get(id).cloned().unwrap_or(reference)
+            }
+            PointReference::None => reference,
+        };
+        let airport = |id: Option<String>| match id.as_ref().and_then(|id| alias.get(id)) {
+            Some(PointReference::AirportHeliport(known)) => Some(known.clone()),
+            _ => id,
+        };
+        for (id, mut segment) in other.route_segments {
+            segment.start = point(segment.start);
+            segment.end = point(segment.end);
+            self.route_segments.insert(id, segment);
+        }
+        self.routes.extend(other.routes);
+        for (id, mut leg) in other.arrival_legs {
+            leg.start = point(leg.start);
+            leg.end = point(leg.end);
+            self.arrival_legs.insert(id, leg);
+        }
+        for (id, mut leg) in other.departure_legs {
+            leg.start = point(leg.start);
+            leg.end = point(leg.end);
+            self.departure_legs.insert(id, leg);
+        }
+        for (id, mut star) in other.standard_instrument_arrivals {
+            star.airport_heliport = airport(star.airport_heliport);
+            star.connecting_points = star.connecting_points.into_iter().map(point).collect();
+            self.standard_instrument_arrivals.insert(id, star);
+        }
+        for (id, mut sid) in other.standard_instrument_departures {
+            sid.airport_heliport = airport(sid.airport_heliport);
+            sid.connecting_points = sid.connecting_points.into_iter().map(point).collect();
+            self.standard_instrument_departures.insert(id, sid);
+        }
+    }
+
+    /// Two points of the same name closer than this (metres), in two data
+    /// sets merged with [`merge`](Self::merge), are the same point.
+    pub const SAME_POINT: f64 = 5_000.;
+
     /// Resolve SID connecting points by procedure designator.
     pub fn resolve_sid_points(&self, name: &str) -> Vec<ResolvedPoint> {
         let sid_ids = self
@@ -1163,4 +1268,13 @@ fn score_hybrid(a: &Coor2D, b: &Coor2D, x: &Coor2D) -> f64 {
     );
     // Combine the two metrics into a score
     bearing_diff / 180. + (gap_ratio - 1.0).max(0.)
+}
+
+/// Great-circle distance in metres between two positions in degrees.
+fn haversine(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let (phi1, phi2) = (lat1.to_radians(), lat2.to_radians());
+    let dphi = phi2 - phi1;
+    let dlambda = (lon2 - lon1).to_radians();
+    let a = (dphi / 2.).sin().powi(2) + phi1.cos() * phi2.cos() * (dlambda / 2.).sin().powi(2);
+    2. * 6_371_008.8 * a.sqrt().asin()
 }

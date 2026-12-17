@@ -324,3 +324,50 @@ fn archive_in_effect_at_a_date() {
 
     std::fs::remove_dir_all(&directory).unwrap();
 }
+
+#[test]
+fn merged_datasets_meet_at_shared_points() {
+    // another data set: airway B111 from EEEEE to AAAAA, published there
+    // with its own identifier and a position 100 m away
+    let documents = [
+        (
+            "DesignatedPoint",
+            message(&[point("qe", "EEEEE", 30.0, 108.0), point("qa", "AAAAA", 30.0009, 110.0)]),
+        ),
+        (
+            "Route",
+            message(&[feature(
+                "Route",
+                "r2",
+                "<aixm:designatorSecondLetter>B</aixm:designatorSecondLetter><aixm:designatorNumber>111</aixm:designatorNumber>",
+            )]),
+        ),
+        ("RouteSegment", message(&[segment("t1", "r2", "qe", "qa")])),
+        ("AirportHeliport", message(&[])),
+        ("Navaid", message(&[])),
+    ];
+    let files = documents
+        .into_iter()
+        .map(|(kind, xml)| {
+            (
+                format!("{kind}.BASELINE.zip"),
+                zip(&[(format!("{kind}.BASELINE"), xml)]),
+            )
+        })
+        .collect();
+    let mut database = AirwayDatabase::from_source(&EurocontrolAixmBytes { files }).unwrap();
+    let china = EaipChinaArchive::from_bytes(NAME, china_archive()).unwrap();
+    database.merge(AirwayDatabase::from_source(&china).unwrap());
+
+    let route = crate::data::field15::Field15Parser::parse("EEEEE B111 AAAAA A999 DDDDD");
+    let segments = database.enrich_route(route);
+    let names = segments.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+    let b111 = Some("B111".to_string());
+    let a999 = Some("A999".to_string());
+    assert_eq!(names, [b111, a999.clone(), a999.clone(), a999]);
+    // AAAAA is the point of the first data set
+    assert!(matches!(
+        &segments[0].end,
+        crate::data::eurocontrol::database::ResolvedPoint::DesignatedPoint(p) if p.identifier == "qa"
+    ));
+}
