@@ -1172,6 +1172,242 @@ fn inspect_delimited_content<R: std::io::Read>(file: R) -> Result<DelimitedConte
     Ok((line_count, header_columns, delimiter))
 }
 
+impl crate::data::eurocontrol::database::AirwayDatabase {
+    /// The database of a NASR subscription file (28-day zip of the FAA):
+    /// airports, navaids, fixes and airways (e.g. `R338` in Alaska), to be
+    /// merged with other databases to resolve routes in field 15.
+    ///
+    /// A point is referred to by its identifier only in an airway: of the
+    /// points with this identifier, the closest to the previous point of the
+    /// airway is taken.
+    pub fn from_nasr<P: AsRef<Path>>(path: P) -> Result<Self, ThrustError> {
+        use crate::data::core::aixm::route_segment::PointReference;
+
+        let mut bundle = open_csv_bundle(&path)?;
+        let data = parse_field15_data_from_csv_bundle(&mut bundle)?;
+        // the North American Routes (NAR) between an inland fix and an
+        // oceanic entry or exit: N431B is ALLEX DCT ELSIR
+        let nars = read_csv_rows(&mut bundle, "PFR_BASE.csv").unwrap_or_default();
+        let mut database = Self::default();
+        let mut by_ident: HashMap<String, Vec<(PointReference, f64, f64)>> = HashMap::new();
+        for (i, point) in data.points.iter().enumerate() {
+            // navaids are identified as OME:VOR/DME
+            let ident = point.identifier.split(':').next().unwrap_or("").trim().to_uppercase();
+            if ident.is_empty() {
+                continue;
+            }
+            let id = format!("faa_nasr/{}/{}/{i}", point.kind, point.identifier.trim().to_uppercase());
+            let reference = match point.kind.as_str() {
+                "AIRPORT" => {
+                    database.add_airport(&id, &ident, None, point.name.clone(), point.latitude, point.longitude);
+                    PointReference::AirportHeliport(id)
+                }
+                "NAVAID" => {
+                    let kind = point.point_type.clone().unwrap_or_default();
+                    database.add_navaid(&id, &ident, &kind, point.latitude, point.longitude, point.name.clone());
+                    PointReference::Navaid(id)
+                }
+                _ => {
+                    database.add_designated_point(&id, &ident, point.latitude, point.longitude);
+                    PointReference::DesignatedPoint(id)
+                }
+            };
+            by_ident
+                .entry(ident)
+                .or_default()
+                .push((reference, point.latitude, point.longitude));
+        }
+
+        // consecutive segments of the same airway (one row of AWY_BASE.csv)
+        let mut chains: Vec<(String, Vec<String>)> = vec![];
+        let mut previous: Option<(String, Option<String>)> = None;
+        for segment in &data.airways {
+            let key = (segment.airway_id.clone(), segment.airway_location.clone());
+            let follows = previous.as_ref() == Some(&key)
+                && chains.last().and_then(|(_, p)| p.last()) == Some(&segment.from_point);
+            if !follows {
+                chains.push((segment.airway_id.clone(), vec![segment.from_point.clone()]));
+            }
+            if let Some((_, points)) = chains.last_mut() {
+                points.push(segment.to_point.clone());
+            }
+            previous = Some(key);
+        }
+        for row in &nars {
+            let field = |k: &str| row.get(k).map(|v| v.trim().to_uppercase()).unwrap_or_default();
+            let designator = field("DESIGNATOR");
+            if field("PFR_TYPE_CODE") != "NAR" || designator.is_empty() {
+                continue;
+            }
+            let (inland, coastal) = (field("INLAND_FAC_FIX"), field("COASTAL_FIX"));
+            if inland.is_empty() || coastal.is_empty() {
+                continue;
+            }
+            let mut idents = vec![inland];
+            idents.extend(
+                field("ROUTE_STRING")
+                    .split_whitespace()
+                    .filter(|t| *t != "DIRECT" && *t != designator && by_ident.contains_key(*t))
+                    .map(String::from),
+            );
+            idents.push(coastal);
+            if !chains.iter().any(|(d, p)| *d == designator && *p == idents) {
+                chains.push((designator, idents));
+            }
+        }
+        let resolve = |idents: &[String]| -> Vec<PointReference> {
+            let mut points: Vec<PointReference> = vec![];
+            let mut last: Option<(f64, f64)> = None;
+            for (j, ident) in idents.iter().enumerate() {
+                let Some(candidates) = by_ident.get(&ident.trim().to_uppercase()) else {
+                    continue;
+                };
+                // the first point: the closest to the next one
+                let anchor = last.or_else(|| {
+                    idents
+                        .get(j + 1)
+                        .and_then(|next| by_ident.get(&next.trim().to_uppercase()))
+                        .and_then(|c| c.first())
+                        .map(|(_, lat, lon)| (*lat, *lon))
+                });
+                // the closest, then navaids before fixes before airports
+                // (Nome: the airport OME and the VOR/DME OME), within 0.5°
+                let distance = |p: &(PointReference, f64, f64)| {
+                    anchor.map_or(0., |(lat, lon)| ((p.1 - lat).powi(2) + (p.2 - lon).powi(2)).sqrt())
+                };
+                let rank = |p: &(PointReference, f64, f64)| match p.0 {
+                    PointReference::Navaid(_) => 0,
+                    PointReference::DesignatedPoint(_) => 1,
+                    _ => 2,
+                };
+                let closest = candidates.iter().map(distance).fold(f64::INFINITY, f64::min);
+                let best = candidates
+                    .iter()
+                    .filter(|p| distance(p) < closest + 0.5)
+                    .min_by(|a, b| rank(a).cmp(&rank(b)).then(distance(a).total_cmp(&distance(b))));
+                if let Some((reference, lat, lon)) = best {
+                    points.push(reference.clone());
+                    last = Some((*lat, *lon));
+                }
+            }
+            points
+        };
+        for (i, (designator, idents)) in chains.iter().enumerate() {
+            let points = resolve(idents);
+            database.add_route(&format!("faa_nasr/route/{designator}/{i}"), designator, &points);
+        }
+
+        // SIDs (DP_RTE.csv, code LBSTA8.LBSTA) and STARs (STAR_RTE.csv, code
+        // ROBUC.ROBUC3): bodies and transitions, their points listed from
+        // the airport side, so in the reverse order of flight; bodies with
+        // the airports they serve (ARPT_RWY_ASSOC: BOS/09, by FAA code)
+        let icao: HashMap<String, String> = data
+            .points
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.kind == "AIRPORT")
+            .fold(
+                HashMap::new(),
+                |mut acc: HashMap<(u64, u64), Vec<(usize, String)>>, (i, p)| {
+                    acc.entry((p.latitude.to_bits(), p.longitude.to_bits()))
+                        .or_default()
+                        .push((i, p.identifier.trim().to_uppercase()));
+                    acc
+                },
+            )
+            .into_values()
+            .flat_map(|group| {
+                let four = group.iter().find(|(_, id)| id.len() == 4).cloned();
+                group.into_iter().filter_map(move |(_, id)| {
+                    four.as_ref()
+                        .map(|(j, four)| (id, format!("faa_nasr/AIRPORT/{four}/{j}")))
+                })
+            })
+            .collect();
+        for (file, departure) in [("DP_RTE.csv", true), ("STAR_RTE.csv", false)] {
+            let rows = read_csv_rows(&mut bundle, file).unwrap_or_default();
+            let code_field = if departure {
+                "DP_COMPUTER_CODE"
+            } else {
+                "STAR_COMPUTER_CODE"
+            };
+            // (code, portion, route name, body, transition) -> (seq, point, airports)
+            let mut groups: HashMap<ProcedureKey, Vec<(i64, String, String)>> = HashMap::new();
+            for row in &rows {
+                let field = |k: &str| row.get(k).map(|v| v.trim().to_uppercase()).unwrap_or_default();
+                let key = (
+                    field(code_field),
+                    field("ROUTE_PORTION_TYPE"),
+                    field("ROUTE_NAME"),
+                    field("BODY_SEQ"),
+                    field("TRANSITION_COMPUTER_CODE"),
+                );
+                let seq = field("POINT_SEQ").parse::<i64>().unwrap_or(0);
+                groups
+                    .entry(key)
+                    .or_default()
+                    .push((seq, field("POINT"), field("ARPT_RWY_ASSOC")));
+            }
+            let mut keys: Vec<_> = groups.keys().cloned().collect();
+            keys.sort();
+            for (i, key) in keys.iter().enumerate() {
+                let mut legs = groups[key].clone();
+                legs.sort_by_key(|(seq, _, _)| -seq);
+                let code = &key.0;
+                let designator = if departure {
+                    code.split('.').next().unwrap_or(code)
+                } else {
+                    code.split('.').nth(1).unwrap_or(code)
+                };
+                let idents: Vec<String> = legs
+                    .iter()
+                    .map(|(_, p, _)| p.clone())
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                let points = resolve(&idents);
+                if points.len() < 2 {
+                    continue;
+                }
+                let mut airports: Vec<String> = legs
+                    .iter()
+                    .flat_map(|(_, _, a)| {
+                        a.split(',')
+                            .map(|x| x.trim().split('/').next().unwrap_or("").to_string())
+                    })
+                    .filter(|a| !a.is_empty())
+                    .filter_map(|a| icao.get(&a).cloned())
+                    .collect();
+                airports.sort();
+                airports.dedup();
+                let kind = if departure { "sid" } else { "star" };
+                if airports.is_empty() {
+                    database.add_procedure(
+                        &format!("faa_nasr/{kind}/{code}/{i}"),
+                        departure,
+                        designator,
+                        None,
+                        &points,
+                    );
+                }
+                for airport in airports {
+                    database.add_procedure(
+                        &format!("faa_nasr/{kind}/{code}/{i}/{airport}"),
+                        departure,
+                        designator,
+                        Some(airport),
+                        &points,
+                    );
+                }
+            }
+        }
+        Ok(database)
+    }
+}
+
+/// A SID or STAR body or transition of the NASR: code, route portion, route
+/// name, body sequence, transition code.
+type ProcedureKey = (String, String, String, String, String);
+
 #[cfg(test)]
 mod tests {
     use super::{

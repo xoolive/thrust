@@ -31,6 +31,8 @@ tracing-subscriber = { version = "0.3.23", optional = true }
 axum = { version = "0.8", features = ["macros", "tokio"], optional = true }
 tower-http = { version = "0.7", features = ["cors"], optional = true }
 zip = "9.2.2"
+tar = { version = "0.4.47", default-features = false }
+ruzstd = "0.9.1"
 
 [features]
 default = []

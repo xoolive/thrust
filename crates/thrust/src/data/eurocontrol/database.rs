@@ -44,7 +44,7 @@ use crate::error::ThrustError;
 /// let db = AirwayDatabase::new(Path::new("/path/to/eurocontrol/data"))?;
 /// let exit_points = db.resolve_sid_points("RCKT2");
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AirwayDatabase {
     pub(crate) airports: HashMap<String, AirportHeliport>,
     pub(crate) navaids: HashMap<String, Navaid>,
@@ -190,6 +190,162 @@ impl AirwayDatabase {
     /// Two points of the same name closer than this (metres), in two data
     /// sets merged with [`merge`](Self::merge), are the same point.
     pub const SAME_POINT: f64 = 5_000.;
+
+    /// Add a designated point (waypoint), for databases built from other
+    /// sources than AIXM (see [`crate::data::aiploader`] and the FAA NASR).
+    pub fn add_designated_point(&mut self, id: &str, designator: &str, latitude: f64, longitude: f64) {
+        self.designated_points.insert(
+            id.to_string(),
+            DesignatedPoint {
+                identifier: id.to_string(),
+                latitude,
+                longitude,
+                designator: designator.to_string(),
+                name: None,
+                r#type: String::new(),
+            },
+        );
+    }
+
+    /// Add a navaid, identified by its published identifier (`ident`).
+    pub fn add_navaid(
+        &mut self,
+        id: &str,
+        ident: &str,
+        kind: &str,
+        latitude: f64,
+        longitude: f64,
+        description: Option<String>,
+    ) {
+        self.navaids.insert(
+            id.to_string(),
+            Navaid {
+                identifier: id.to_string(),
+                latitude,
+                longitude,
+                name: Some(ident.to_string()),
+                r#type: kind.to_string(),
+                description,
+            },
+        );
+    }
+
+    /// Add an airport.
+    pub fn add_airport(
+        &mut self,
+        id: &str,
+        icao: &str,
+        iata: Option<String>,
+        name: Option<String>,
+        latitude: f64,
+        longitude: f64,
+    ) {
+        self.airports.insert(
+            id.to_string(),
+            AirportHeliport {
+                identifier: id.to_string(),
+                latitude,
+                longitude,
+                icao: icao.to_string(),
+                iata,
+                name: name.unwrap_or_default(),
+                ..Default::default()
+            },
+        );
+    }
+
+    /// Add an ATS route (e.g. `UM605`, `Y88`) through points in order, as
+    /// one segment between consecutive points.
+    pub fn add_route(&mut self, id: &str, designator: &str, points: &[PointReference]) {
+        let mut route = route_parts(designator);
+        route.identifier = id.to_string();
+        self.routes.insert(id.to_string(), route);
+        for (i, pair) in points.windows(2).enumerate() {
+            let segment = format!("{id}/{i}");
+            self.route_segments.insert(
+                segment.clone(),
+                RouteSegment {
+                    identifier: segment,
+                    route_formed: Some(id.to_string()),
+                    start: pair[0].clone(),
+                    end: pair[1].clone(),
+                },
+            );
+        }
+    }
+
+    /// Add a SID (`departure`) or a STAR through its fixes in order, at an
+    /// airport (the id of an airport of the database).
+    pub fn add_procedure(
+        &mut self,
+        id: &str,
+        departure: bool,
+        designator: &str,
+        airport: Option<String>,
+        points: &[PointReference],
+    ) {
+        for (i, pair) in points.windows(2).enumerate() {
+            let leg = format!("{id}/{i}");
+            if departure {
+                self.departure_legs.insert(
+                    leg.clone(),
+                    DepartureLeg {
+                        identifier: leg,
+                        departure: Some(id.to_string()),
+                        start: pair[0].clone(),
+                        end: pair[1].clone(),
+                    },
+                );
+            } else {
+                self.arrival_legs.insert(
+                    leg.clone(),
+                    ArrivalLeg {
+                        identifier: leg,
+                        arrival: Some(id.to_string()),
+                        start: pair[0].clone(),
+                        end: pair[1].clone(),
+                    },
+                );
+            }
+        }
+        let connecting_points = match (points.first(), points.last()) {
+            (Some(first), Some(last)) => vec![if departure { last } else { first }.clone()],
+            _ => vec![],
+        };
+        if departure {
+            self.standard_instrument_departures.insert(
+                id.to_string(),
+                StandardInstrumentDeparture {
+                    identifier: id.to_string(),
+                    designator: designator.to_string(),
+                    airport_heliport: airport,
+                    instruction: None,
+                    connecting_points,
+                },
+            );
+        } else {
+            self.standard_instrument_arrivals.insert(
+                id.to_string(),
+                StandardInstrumentArrival {
+                    identifier: id.to_string(),
+                    designator: designator.to_string(),
+                    airport_heliport: airport,
+                    instruction: None,
+                    connecting_points,
+                },
+            );
+        }
+    }
+
+    /// The number of airports, navaids, designated points and routes.
+    pub fn counts(&self) -> (usize, usize, usize, usize) {
+        (
+            self.airports.len(),
+            self.navaids.len(),
+            self.designated_points.len(),
+            self.routes.len(),
+        )
+    }
 
     /// Resolve SID connecting points by procedure designator.
     pub fn resolve_sid_points(&self, name: &str) -> Vec<ResolvedPoint> {
@@ -515,6 +671,33 @@ fn order_route_segments(segments: Vec<ResolvedRouteSegment>) -> Vec<ResolvedRout
     ordered
 }
 
+/// The parts of a route designator, as in AIXM: `UM605` is prefix `U`,
+/// letter `M`, number `605`; `A1B` is letter `A`, number `1`, multiple `B`.
+fn route_parts(designator: &str) -> Route {
+    let name = designator.trim().to_uppercase();
+    let (name, multiple) = match name.chars().last() {
+        Some(last) if last.is_alphabetic() && name.chars().any(|c| c.is_ascii_digit()) => {
+            (name[..name.len() - 1].to_string(), Some(last.to_string()))
+        }
+        _ => (name.clone(), None),
+    };
+    let (prefix, rest) = if name.starts_with('U') && name.len() >= 3 && !name[1..2].chars().all(|c| c.is_ascii_digit())
+    {
+        (Some("U".to_string()), &name[1..])
+    } else {
+        (None, &name[..])
+    };
+    let letter = rest.chars().next().map(|c| c.to_string());
+    let number = rest.get(1..).map(|n| n.to_string());
+    Route {
+        identifier: String::new(),
+        prefix,
+        second_letter: letter,
+        number,
+        multiple_identifier: multiple,
+    }
+}
+
 const VALID_ROUTE_PREFIXES: [&str; 32] = [
     "UN", "UM", "UL", "UT", "UZ", "UY", "UP", "UA", "UB", "UG", "UH", "UJ", "UQ", "UR", "UV", "UW", "L", "A", "B", "G",
     "H", "J", "Q", "R", "T", "V", "W", "Y", "Z", "M", "N", "P",
@@ -796,12 +979,56 @@ impl ResolvedRoute {
                         && route.multiple_identifier.as_deref() == multiple.as_deref()
                 })
                 .collect::<Vec<_>>();
-            return candidates
+            // the routes of national sources (aiploader, FAA NASR) first: in
+            // their countries, they are more precise than what other data
+            // sets have of them (EUROCONTROL has parts of N147 in Uzbekistan)
+            let national = |route: &&Route| {
+                route.identifier.starts_with("aiploader/") || route.identifier.starts_with("faa_nasr/")
+            };
+            let (first, others): (Vec<&Route>, Vec<&Route>) = candidates.into_iter().partition(national);
+            let first = first
                 .iter()
                 .map(|route| ResolvedRoute::from_db(route, db))
-                .collect();
+                .collect::<Vec<_>>();
+            let others = others
+                .iter()
+                .map(|route| ResolvedRoute::from_db(route, db))
+                .collect::<Vec<_>>();
+            // a route published in parts, by two countries (N147 in
+            // Uzbekistan to BORIS, then in Kazakhstan): its parts joined where
+            // they share a point, those of national sources first
+            let union = |routes: &[&ResolvedRoute]| ResolvedRoute {
+                segments: routes.iter().flat_map(|r| r.segments.iter().cloned()).collect(),
+                name: routes[0].name.clone(),
+            };
+            let mut routes: Vec<ResolvedRoute> = first.iter().chain(others.iter()).cloned().collect();
+            if first.len() > 1 {
+                routes.push(union(&first.iter().collect::<Vec<_>>()));
+            }
+            if !first.is_empty() && !others.is_empty() || others.len() > 1 {
+                routes.push(union(&first.iter().chain(others.iter()).collect::<Vec<_>>()));
+            }
+            return routes;
         }
         vec![]
+    }
+
+    /// The point of the route at the position of another point (less than
+    /// 200 metres away), if any.
+    pub fn colocated(&self, point: &ResolvedPoint) -> Option<ResolvedPoint> {
+        let position = |p: &ResolvedPoint| match p {
+            ResolvedPoint::AirportHeliport(a) => Some((a.latitude, a.longitude)),
+            ResolvedPoint::Navaid(n) => Some((n.latitude, n.longitude)),
+            ResolvedPoint::DesignatedPoint(d) => Some((d.latitude, d.longitude)),
+            ResolvedPoint::Coordinates { latitude, longitude } => Some((*latitude, *longitude)),
+            ResolvedPoint::None => None,
+        };
+        let (lat, lon) = position(point)?;
+        self.segments
+            .iter()
+            .flat_map(|s| [&s.start, &s.end])
+            .find(|p| position(p).is_some_and(|(la, lo)| haversine(lat, lon, la, lo) < 200.))
+            .cloned()
     }
 
     /// Check if the route contains the specified point.
@@ -1017,6 +1244,38 @@ impl AirwayDatabase {
                     resolved.push(EnrichedCandidates::Direct());
                 }
                 _ => {}
+            }
+        }
+
+        // 0. A point not on an adjacent airway, but at the position of one of
+        // its points, may be that point: TRK (Turkistan DVOR/DME) is ELAHA
+        // on Z621 in Kazakhstan, while EUROCONTROL has N147 to TRK. The
+        // points of the airway at the same position are added to the
+        // candidates, which the next steps select.
+        for i in 0..resolved.len() {
+            let (before_i, i_and_after) = &mut resolved.split_at_mut(i);
+            if let (EnrichedCandidates::Point((points, _, _)), after_i) = i_and_after.split_first_mut().unwrap() {
+                let mut sides: Vec<&Vec<ResolvedRoute>> = vec![];
+                if let Some(EnrichedCandidates::Airway((r, _, _, _))) = before_i.last() {
+                    sides.push(r);
+                }
+                if let Some(EnrichedCandidates::Airway((r, _, _, _))) = after_i.first() {
+                    sides.push(r);
+                }
+                let mut added: Vec<ResolvedPoint> = vec![];
+                for routes in sides {
+                    if routes.is_empty() || points.iter().any(|p| routes.iter().any(|r| r.contains(p))) {
+                        continue;
+                    }
+                    for p in points.iter() {
+                        if let Some(c) = routes.iter().find_map(|r| r.colocated(p)) {
+                            if !points.contains(&c) && !added.contains(&c) {
+                                added.push(c);
+                            }
+                        }
+                    }
+                }
+                points.extend(added);
             }
         }
 

@@ -129,15 +129,83 @@ pub fn eaipchina_archive(path: &Path, when: Option<DateTime<Utc>>) -> Result<Sel
     }
 }
 
+/// The editions of aiploader in effect at a date (see
+/// [`crate::data::aiploader::at`]), listed in `airac` (`japan 2026-11-26,
+/// korea 2026-12-10`); none when the folder has no archive.
+pub fn aiploader_editions(root: &Path, when: Option<DateTime<Utc>>) -> Option<SelectedSource> {
+    let day = when.map(|t| t.format("%Y-%m-%d").to_string());
+    let available = crate::data::aiploader::editions(root);
+    if available.is_empty() {
+        return None;
+    }
+    let mut chosen = vec![];
+    let mut exact = true;
+    for (country, editions) in &available {
+        let before: Vec<_> = editions
+            .iter()
+            .filter(|(d, _)| day.as_ref().is_none_or(|day| d <= day))
+            .collect();
+        exact &= !before.is_empty();
+        let latest = before.last().copied().or(editions.first());
+        if let Some((date, _)) = latest {
+            chosen.push(format!("{country} {date}"));
+        }
+    }
+    Some(SelectedSource {
+        family: "aiploader".to_string(),
+        label: "aiploader".to_string(),
+        path: root.to_path_buf(),
+        airac: Some(chosen.join(", ")),
+        exact,
+    })
+}
+
+/// The NASR subscription file in effect at a date: the file itself, or in a
+/// folder the latest `*_Effective_YYYY-MM-DD.zip` before the date (or the
+/// earliest one).
+pub fn nasr_file(path: &Path, when: Option<DateTime<Utc>>) -> Option<SelectedSource> {
+    let source = |file: PathBuf, effective: Option<String>, exact: bool| SelectedSource {
+        family: "faa".to_string(),
+        label: "faa_nasr".to_string(),
+        path: file,
+        airac: effective,
+        exact,
+    };
+    if path.is_file() {
+        return Some(source(path.to_path_buf(), None, true));
+    }
+    let mut files: Vec<(String, PathBuf)> = std::fs::read_dir(path)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().to_string();
+            let date = name.strip_suffix(".zip")?.rsplit('_').next()?.to_string();
+            chrono::NaiveDate::parse_from_str(&date, "%Y-%m-%d").ok()?;
+            Some((date, entry.path()))
+        })
+        .collect();
+    files.sort();
+    let day = when.map(|t| t.format("%Y-%m-%d").to_string());
+    let before = files.iter().rfind(|(d, _)| day.as_ref().is_none_or(|day| d <= day));
+    match before {
+        Some((date, file)) => Some(source(file.clone(), Some(date.clone()), true)),
+        None => files
+            .first()
+            .map(|(date, file)| source(file.clone(), Some(date.clone()), false)),
+    }
+}
+
 /// Where the AIRAC data of each provider is, and the data read so far.
 #[derive(Debug, Default)]
 pub struct AiracSources {
     eurocontrol: Option<PathBuf>,
     eaipchina: Option<PathBuf>,
-    /// The data sets read, by path.
-    read: Mutex<HashMap<PathBuf, Arc<AirwayDatabase>>>,
-    /// The merged databases, by the paths of their data sets.
-    merged: Mutex<HashMap<Vec<PathBuf>, Arc<AirwayDatabase>>>,
+    aiploader: Option<PathBuf>,
+    nasr: Option<PathBuf>,
+    /// The data sets read, by path (and editions, for aiploader).
+    read: Mutex<HashMap<String, Arc<AirwayDatabase>>>,
+    /// The merged databases, by the keys of their data sets.
+    merged: Mutex<HashMap<Vec<String>, Arc<AirwayDatabase>>>,
 }
 
 impl AiracSources {
@@ -158,6 +226,21 @@ impl AiracSources {
         self.clear();
     }
 
+    /// The archives of aiploader (`<root>/<country>/<date>.tar.zst`: Japan,
+    /// Korea, Kazakhstan…): for each country and table, the latest edition in
+    /// effect at the date.
+    pub fn set_aiploader(&mut self, path: impl Into<PathBuf>) {
+        self.aiploader = Some(path.into());
+        self.clear();
+    }
+
+    /// FAA NASR subscription files: a zip
+    /// (`28DaySubscription_Effective_YYYY-MM-DD.zip`), or a folder of them.
+    pub fn set_nasr(&mut self, path: impl Into<PathBuf>) {
+        self.nasr = Some(path.into());
+        self.clear();
+    }
+
     fn clear(&mut self) {
         self.read.lock().expect("lock").clear();
         self.merged.lock().expect("lock").clear();
@@ -172,27 +255,47 @@ impl AiracSources {
         if let Some(path) = &self.eaipchina {
             selected.push(eaipchina_archive(path, when)?);
         }
+        if let Some(path) = &self.aiploader {
+            if let Some(source) = aiploader_editions(path, when) {
+                selected.push(source);
+            }
+        }
+        if let Some(path) = &self.nasr {
+            if let Some(source) = nasr_file(path, when) {
+                selected.push(source);
+            }
+        }
         Ok(selected)
     }
 
     /// The merged database of the providers for a date (or the latest
     /// data): each data set is read on first use, then kept.
     pub fn database(&self, when: Option<DateTime<Utc>>) -> Result<Arc<AirwayDatabase>, ThrustError> {
-        let paths: Vec<PathBuf> = self.select(when)?.into_iter().map(|s| s.path).collect();
-        if paths.is_empty() {
+        let selected = self.select(when)?;
+        if selected.is_empty() {
             return Err(ThrustError::InvalidData("no AIRAC data configured".to_string()));
         }
-        if let Some(database) = self.merged.lock().expect("lock").get(&paths) {
+        // aiploader: the editions selected (in `airac`) are part of the key
+        let keys: Vec<String> = selected
+            .iter()
+            .map(|s| format!("{}|{}", s.path.display(), s.airac.as_deref().unwrap_or("")))
+            .collect();
+        if let Some(database) = self.merged.lock().expect("lock").get(&keys) {
             return Ok(database.clone());
         }
+        let day = when.map(|t| t.format("%Y-%m-%d").to_string());
         let mut sets = Vec::new();
-        for path in &paths {
-            let cached = self.read.lock().expect("lock").get(path).cloned();
+        for (source, key) in selected.iter().zip(&keys) {
+            let cached = self.read.lock().expect("lock").get(key).cloned();
             let database = match cached {
                 Some(database) => database,
                 None => {
-                    let database = Arc::new(AirwayDatabase::new(path)?);
-                    self.read.lock().expect("lock").insert(path.clone(), database.clone());
+                    let database = Arc::new(match source.family.as_str() {
+                        "aiploader" => AirwayDatabase::from_aiploader(&source.path, day.as_deref())?,
+                        "faa" => AirwayDatabase::from_nasr(&source.path)?,
+                        _ => AirwayDatabase::new(&source.path)?,
+                    });
+                    self.read.lock().expect("lock").insert(key.clone(), database.clone());
                     database
                 }
             };
@@ -210,7 +313,7 @@ impl AiracSources {
                 Arc::new(merged)
             }
         };
-        self.merged.lock().expect("lock").insert(paths, database.clone());
+        self.merged.lock().expect("lock").insert(keys, database.clone());
         Ok(database)
     }
 }
