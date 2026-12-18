@@ -11,7 +11,8 @@ use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, Utc};
 use thrust::data::eurocontrol::database::{ResolvedPoint, ResolvedRoute, ResolvedRouteSegment};
-use thrust::data::field15::Field15Parser;
+use thrust::data::field15::{Connector, Field15Element, Field15Parser, Point as FiledPoint};
+use thrust::data::oceanic::{expand_tracks, OceanicTrack};
 use thrust::data::sources::{AiracSources, SelectedSource};
 
 uniffi::setup_scaffolding!();
@@ -81,6 +82,10 @@ pub struct Segment {
     pub start: Point,
     pub end: Point,
     pub name: Option<String>,
+    /// False when the segment stands, as a straight line, for what the data
+    /// do not know: an airway or a track of the flight plan not found, or
+    /// points of the flight plan left out.
+    pub resolved: bool,
 }
 
 impl Segment {
@@ -89,6 +94,7 @@ impl Segment {
             start: Point::from_resolved(segment.start)?,
             end: Point::from_resolved(segment.end)?,
             name: segment.name,
+            resolved: true,
         })
     }
 }
@@ -129,6 +135,61 @@ fn date(when: Option<f64>) -> Option<DateTime<Utc>> {
 #[derive(uniffi::Object, Default)]
 pub struct Resolver {
     sources: RwLock<AiracSources>,
+    /// A folder of North Atlantic Tracks, one JSON file per date
+    /// (`2025-09-14.json`, in the format of `thrust.oceanic`).
+    nat: RwLock<Option<std::path::PathBuf>>,
+}
+
+/// The tracks of the files of the days around a date.
+fn tracks_around(folder: &std::path::Path, when: DateTime<Utc>) -> Vec<OceanicTrack> {
+    (-1..=1)
+        .filter_map(|days| {
+            let day = when + chrono::Duration::days(days);
+            let path = folder.join(format!("{}.json", day.format("%Y-%m-%d")));
+            let content = std::fs::read_to_string(path).ok()?;
+            serde_json::from_str::<Vec<OceanicTrack>>(&content).ok()
+        })
+        .flatten()
+        .collect()
+}
+
+/// Marks the segments standing for what the data do not know: a direct
+/// segment where the flight plan has an airway or a track between its two
+/// points, or a segment over points of the flight plan left out.
+fn mark_unresolved(elements: &[Field15Element], segments: &mut [Segment]) {
+    // the named points of the flight plan, and the connector before each
+    let mut filed: Vec<(String, Option<String>)> = vec![];
+    let mut connector: Option<String> = None;
+    for element in elements {
+        match element {
+            Field15Element::Point(FiledPoint::Waypoint(name)) => {
+                filed.push((name.clone(), connector.take()));
+            }
+            Field15Element::Point(_) => filed.push((String::new(), connector.take())),
+            Field15Element::Connector(Connector::Direct) => connector = None,
+            Field15Element::Connector(Connector::Airway(name)) => connector = Some(name.clone()),
+            Field15Element::Connector(Connector::Nat(name)) => connector = Some(name.clone()),
+            _ => {}
+        }
+    }
+    let mut from = 0;
+    for segment in segments.iter_mut() {
+        let (Some(start), Some(end)) = (&segment.start.name, &segment.end.name) else {
+            continue;
+        };
+        let Some(i) = filed[from..].iter().position(|(n, _)| n == start).map(|i| i + from) else {
+            continue;
+        };
+        let Some(j) = filed[i + 1..].iter().position(|(n, _)| n == end).map(|j| j + i + 1) else {
+            continue;
+        };
+        from = i;
+        let skipped = j > i + 1;
+        let unknown_airway = segment.name.is_none() && filed[j].1.is_some();
+        if skipped || unknown_airway {
+            segment.resolved = false;
+        }
+    }
 }
 
 #[uniffi::export]
@@ -148,6 +209,24 @@ impl Resolver {
     /// of archives.
     pub fn eaipchina(&self, path: String) {
         self.sources.write().expect("lock").set_eaipchina(path);
+    }
+
+    /// The archives of aiploader (`<root>/<country>/<date>.tar.zst`: Japan,
+    /// Korea, Kazakhstan, Uzbekistan, Turkmenistan…).
+    pub fn aiploader(&self, path: String) {
+        self.sources.write().expect("lock").set_aiploader(path);
+    }
+
+    /// FAA NASR subscription files (`28DaySubscription_Effective_*.zip`): a
+    /// zip, or a folder of them.
+    pub fn nasr(&self, path: String) {
+        self.sources.write().expect("lock").set_nasr(path);
+    }
+
+    /// North Atlantic Tracks: a folder of JSON files, one per date
+    /// (`2025-09-14.json`), to expand the tracks of the routes (`NATD`).
+    pub fn nat(&self, path: String) {
+        *self.nat.write().expect("lock") = Some(path.into());
     }
 
     /// The data of each provider for a date (seconds since 1970, UTC), or
@@ -178,8 +257,15 @@ impl Resolver {
     ) -> Result<Vec<Segment>, ThrustError> {
         let database = self.sources.read().expect("lock").database(date(when))?;
         let elements = Field15Parser::parse(&route);
-        let segments = database.enrich_route_with_airports(elements, origin.as_deref(), destination.as_deref());
-        Ok(segments.into_iter().filter_map(Segment::from_resolved).collect())
+        let mut segments =
+            database.enrich_route_with_airports(elements.clone(), origin.as_deref(), destination.as_deref());
+        if let (Some(folder), Some(moment)) = (self.nat.read().expect("lock").as_ref(), date(when)) {
+            let tracks = tracks_around(folder, moment);
+            segments = expand_tracks(&elements, segments, &tracks, moment);
+        }
+        let mut segments: Vec<Segment> = segments.into_iter().filter_map(Segment::from_resolved).collect();
+        mark_unresolved(&elements, &mut segments);
+        Ok(segments)
     }
 
     /// The segments of a SID (`departure`) or a STAR published for an
@@ -211,5 +297,45 @@ impl Resolver {
                 ..segment
             })
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn point(name: &str) -> Point {
+        Point {
+            name: Some(name.to_string()),
+            latitude: 0.0,
+            longitude: 0.0,
+            kind: "fix".to_string(),
+        }
+    }
+
+    fn segment(start: &str, end: &str, name: Option<&str>) -> Segment {
+        Segment {
+            start: point(start),
+            end: point(end),
+            name: name.map(str::to_string),
+            resolved: true,
+        }
+    }
+
+    #[test]
+    fn unresolved_segments() {
+        // Y644 found, N147 not found (direct), UNKWN left out
+        let elements = Field15Parser::parse("AGAVO Y644 EGOBA DCT OTBOR N147 ELAHA DCT UNKWN DCT ARBOL DCT KCC");
+        let mut segments = vec![
+            segment("AGAVO", "RILRO", Some("Y644")),
+            segment("RILRO", "EGOBA", Some("Y644")),
+            segment("EGOBA", "OTBOR", None),
+            segment("OTBOR", "ELAHA", None),
+            segment("ELAHA", "ARBOL", None),
+            segment("ARBOL", "KCC", None),
+        ];
+        mark_unresolved(&elements, &mut segments);
+        let flags: Vec<bool> = segments.iter().map(|s| s.resolved).collect();
+        assert_eq!(flags, vec![true, true, true, false, false, true]);
     }
 }

@@ -23,5 +23,6 @@ bindgen = ["uniffi/cli"]
 [dependencies]
 thrust = { package = "traffic-thrust", path = "../thrust" }
 chrono = "0.4"
+serde_json = "1"
 thiserror = "2"
 uniffi = "0.33"
