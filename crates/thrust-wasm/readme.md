@@ -153,6 +153,7 @@ EUROCONTROL AIXM and DDR data resolver.
 **Static Methods:**
 - `fromDdrArchive(zipData: Uint8Array): EurocontrolResolver` — Create from DDR archive
 - `fromDdrFolder(payload: Record<string, Uint8Array>): EurocontrolResolver` — Create from DDR folder payload
+- `fromEaipChinaArchive(fileName: string, zipData: Uint8Array): EurocontrolResolver` — Create from an archive of the AIP data set of China (AIXM 5.1.1)
 
 **Instance Methods:**
 - `parse_airports(zipData: Uint8Array): void` — Parse AIXM airports
@@ -242,6 +243,11 @@ Available from [EUROCONTROL B2B](https://www.eurocontrol.int/service-portfolio/a
 - RouteSegment.BASELINE.zip
 - StandardInstrumentDeparture.BASELINE.zip
 - StandardInstrumentArrival.BASELINE.zip
+
+**AIP data set of China (AIXM 5.1.1):**
+Available for registered users on [eaipchina.cn](https://www.eaipchina.cn/dataset),
+one archive per AIRAC cycle (e.g. `CN_AIP-DS_EFF202611251600_AIRAC2612_V0.zip`),
+passed as downloaded.
 
 **EUROCONTROL DDR:**
 Available from EUROCONTROL B2B (PostOPS database).

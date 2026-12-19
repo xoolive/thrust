@@ -3,44 +3,41 @@ use quick_xml::name::QName;
 use quick_xml::Reader;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::BufReader;
-use std::path::Path;
-use zip::read::ZipArchive;
 
-use crate::data::eurocontrol::aixm::route_segment::PointReference;
-use crate::data::eurocontrol::aixm::Node;
+use super::route_segment::PointReference;
+use super::Node;
 
-use super::{find_node, read_text};
+use super::{find_node, read_text, AixmFeature};
+use std::io::BufRead;
 
-/// A Standard Instrument Departure (SID) procedure.
+/// A Standard Arrival Route (STAR) instrument procedure.
 ///
-/// A SID is a published procedure that guides departing aircraft from the airport
-/// into the en route structure. Each SID consists of one or more departure legs
-/// connecting navigation points and defining the departure transition.
+/// A STAR is a published procedure that guides arriving aircraft from the
+/// en route structure to the terminal area or final approach fix. Each STAR
+/// consists of one or more arrival legs connecting navigation points.
 ///
 /// # Fields
 /// - `identifier`: Unique database key
-/// - `designator`: Published procedure name (e.g., "KSEA05", "RCKT2")
-/// - `airport_heliport`: Departure airport/heliport identifier
+/// - `designator`: Published procedure name (e.g., "KSEA01", "ORCAS3")
+/// - `airport_heliport`: Destination airport/heliport identifier
 /// - `instruction`: Operating procedure notes or restrictions
-/// - `connecting_points`: Sequence of waypoints and navaids defining the departure
+/// - `connecting_points`: Sequence of waypoints and navaids defining the procedure
 ///
 /// # Example
 /// ```ignore
-/// let sid = StandardInstrumentDeparture {
-///     identifier: "SID001".to_string(),
-///     designator: "KSEA05".to_string(),
+/// let star = StandardInstrumentArrival {
+///     identifier: "STAR001".to_string(),
+///     designator: "KSEA01".to_string(),
 ///     airport_heliport: Some("KSEA".to_string()),
 ///     connecting_points: vec![
-///         PointReference::Airport("KSEA".to_string()),
-///         PointReference::DesignatedPoint("KENRY".to_string()),
+///         PointReference::Navaid("SEA".to_string()),
+///         PointReference::DesignatedPoint("APTIN".to_string()),
 ///     ],
 ///     ..Default::default()
 /// };
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct StandardInstrumentDeparture {
+pub struct StandardInstrumentArrival {
     #[serde(skip)]
     pub identifier: String,
     pub designator: String,
@@ -49,32 +46,22 @@ pub struct StandardInstrumentDeparture {
     pub connecting_points: Vec<PointReference>,
 }
 
-pub fn parse_standard_instrument_departure_zip_file<P: AsRef<Path>>(
-    path: P,
-) -> Result<HashMap<String, StandardInstrumentDeparture>, ThrustError> {
-    let file = File::open(path)?;
-    let mut archive = ZipArchive::new(file)?;
-    let mut departures = HashMap::new();
+impl AixmFeature for StandardInstrumentArrival {
+    const FEATURE: &'static str = "StandardInstrumentArrival";
 
-    for i in 0..archive.len() {
-        let file = archive.by_index(i)?;
-        if file.name()?.ends_with(".BASELINE") {
-            let mut reader = Reader::from_reader(BufReader::new(file));
-
-            while let Ok(_node) = find_node(&mut reader, vec![QName("aixm:StandardInstrumentDeparture")], None) {
-                let departure = parse_standard_instrument_departure(&mut reader)?;
-                departures.insert(departure.identifier.clone(), departure);
-            }
-        }
+    fn parse<R: BufRead>(reader: &mut Reader<R>) -> Result<Self, ThrustError> {
+        parse_standard_instrument_arrival(reader)
     }
 
-    Ok(departures)
+    fn identifier(&self) -> &str {
+        &self.identifier
+    }
 }
 
-fn parse_standard_instrument_departure<R: std::io::BufRead>(
+fn parse_standard_instrument_arrival<R: std::io::BufRead>(
     reader: &mut Reader<R>,
-) -> Result<StandardInstrumentDeparture, ThrustError> {
-    let mut departure = StandardInstrumentDeparture::default();
+) -> Result<StandardInstrumentArrival, ThrustError> {
+    let mut arrival = StandardInstrumentArrival::default();
 
     while let Ok(node) = find_node(
         reader,
@@ -85,21 +72,21 @@ fn parse_standard_instrument_departure<R: std::io::BufRead>(
             QName("aixm:instruction"),
             QName("aixm:extension"),
         ],
-        Some(QName("aixm:StandardInstrumentDeparture")),
+        Some(QName("aixm:StandardInstrumentArrival")),
     ) {
         let Node { name, attributes } = node;
         match name {
             QName("gml:identifier") => {
-                departure.identifier = read_text(reader, name)?;
+                arrival.identifier = read_text(reader, name)?;
             }
             QName("aixm:airportHeliport") => {
-                departure.airport_heliport = extract_uuid_href(&attributes);
+                arrival.airport_heliport = extract_uuid_href(&attributes);
             }
             QName("aixm:designator") => {
-                departure.designator = read_text(reader, name)?;
+                arrival.designator = read_text(reader, name)?;
             }
             QName("aixm:instruction") => {
-                departure.instruction = Some(read_text(reader, name)?);
+                arrival.instruction = Some(read_text(reader, name)?);
             }
             QName("aixm:extension") => {
                 while let Ok(node) = find_node(
@@ -108,7 +95,7 @@ fn parse_standard_instrument_departure<R: std::io::BufRead>(
                     Some(QName("aixm:extension")),
                 ) {
                     if let Some(point) = parse_connecting_point(reader, node.name)? {
-                        departure.connecting_points.push(point);
+                        arrival.connecting_points.push(point);
                     }
                 }
             }
@@ -116,7 +103,7 @@ fn parse_standard_instrument_departure<R: std::io::BufRead>(
         }
     }
 
-    Ok(departure)
+    Ok(arrival)
 }
 
 fn parse_connecting_point<R: std::io::BufRead>(

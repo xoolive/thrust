@@ -10,7 +10,13 @@ backends for `traffic`.
 
 - Field15 parsing and resolution helpers.
 - FAA sources (ArcGIS/NASR adapters).
-- EUROCONTROL AIXM and DDR source adapters.
+- AIXM source adapters (`AixmAirportsSource`, `AixmNavpointsSource`,
+  `AixmAirwaysSource`, `AixmAirspacesSource`, `AiracDatabase`): a directory of
+  EUROCONTROL zip files, an archive of the AIP data set of China, or a
+  directory of such archives (with an optional `when` to select the cycle).
+  `AiracDatabase.merge()` adds another database, to resolve routes that
+  cross several data sets (EUROCONTROL and China).
+- EUROCONTROL DDR source adapters.
 - Time/interval utilities backed by Rust extension functions.
 
 ## Install (local editable)

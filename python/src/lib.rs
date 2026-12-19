@@ -6,6 +6,7 @@ pub mod airac;
 pub mod airports;
 pub mod airspaces;
 pub mod airways;
+pub mod aixm;
 pub mod field15;
 pub mod intervals;
 pub mod navpoints;

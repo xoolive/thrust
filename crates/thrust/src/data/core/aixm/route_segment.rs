@@ -2,15 +2,11 @@ use crate::error::ThrustError;
 use quick_xml::name::QName;
 use quick_xml::Reader;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::fs::File;
-use std::io::BufReader;
-use std::path::Path;
-use zip::read::ZipArchive;
 
-use crate::data::eurocontrol::aixm::Node;
+use super::Node;
 
-use super::{find_node, read_text};
+use super::{find_node, read_text, AixmFeature};
+use std::io::BufRead;
 
 /// A single segment of an ATS route connecting two sequential navigation points.
 ///
@@ -94,27 +90,16 @@ impl PointReference {
     }
 }
 
-/**
- * Parse route segment data from a ZIP file containing AIXM data.
- */
-pub fn parse_route_segment_zip_file<P: AsRef<Path>>(path: P) -> Result<HashMap<String, RouteSegment>, ThrustError> {
-    let file = File::open(path)?;
-    let mut archive = ZipArchive::new(file)?;
-    let mut route_segments = HashMap::new();
+impl AixmFeature for RouteSegment {
+    const FEATURE: &'static str = "RouteSegment";
 
-    for i in 0..archive.len() {
-        let file = archive.by_index(i)?;
-        if file.name()?.ends_with(".BASELINE") {
-            let mut reader = Reader::from_reader(BufReader::new(file));
-
-            while let Ok(_node) = find_node(&mut reader, vec![QName("aixm:RouteSegment")], None) {
-                let route_segment = parse_route_segment(&mut reader)?;
-                route_segments.insert(route_segment.identifier.clone(), route_segment);
-            }
-        }
+    fn parse<R: BufRead>(reader: &mut Reader<R>) -> Result<Self, ThrustError> {
+        parse_route_segment(reader)
     }
 
-    Ok(route_segments)
+    fn identifier(&self) -> &str {
+        &self.identifier
+    }
 }
 
 fn parse_route_segment<R: std::io::BufRead>(reader: &mut Reader<R>) -> Result<RouteSegment, ThrustError> {

@@ -1,15 +1,13 @@
 use quick_xml::name::QName;
 use quick_xml::Reader;
 use serde::{Deserialize, Serialize};
-use std::io::BufReader;
-use std::path::Path;
-use std::{collections::HashMap, fs::File};
-use zip::read::ZipArchive;
 
-use crate::data::eurocontrol::aixm::Node;
+use super::Node;
 use crate::error::ThrustError;
 
-use super::{find_node, read_text};
+use super::geometry::parse_positions;
+use super::{find_node, read_text, AixmFeature};
+use std::io::BufRead;
 
 /// An airport or heliport as defined in AIXM (Aeronautical Information Exchange Model).
 ///
@@ -62,25 +60,16 @@ pub struct AirportHeliport {
     pub r#type: String,
 }
 
-/// Parse airport/heliport data from a ZIP file containing AIXM data.
-pub fn parse_airport_heliport_zip_file<P: AsRef<Path>>(
-    path: P,
-) -> Result<HashMap<String, AirportHeliport>, ThrustError> {
-    let file = File::open(path)?;
-    let mut archive = ZipArchive::new(file)?;
-    let mut airports = HashMap::new();
+impl AixmFeature for AirportHeliport {
+    const FEATURE: &'static str = "AirportHeliport";
 
-    for i in 0..archive.len() {
-        let file = archive.by_index(i)?;
-        if file.name()?.ends_with(".BASELINE") {
-            let mut reader = Reader::from_reader(BufReader::new(file));
-            while let Ok(_node) = find_node(&mut reader, vec![QName("aixm:AirportHeliport")], None) {
-                let airport = parse_airport_heliport(&mut reader)?;
-                airports.insert(airport.identifier.clone(), airport);
-            }
-        }
+    fn parse<R: BufRead>(reader: &mut Reader<R>) -> Result<Self, ThrustError> {
+        parse_airport_heliport(reader)
     }
-    Ok(airports)
+
+    fn identifier(&self) -> &str {
+        &self.identifier
+    }
 }
 
 fn parse_airport_heliport<R: std::io::BufRead>(reader: &mut Reader<R>) -> Result<AirportHeliport, ThrustError> {
@@ -127,12 +116,10 @@ fn parse_airport_heliport<R: std::io::BufRead>(reader: &mut Reader<R>) -> Result
                     let Node { name, .. } = node;
                     match name {
                         QName("gml:pos") => {
-                            let coords: Vec<f64> = read_text(reader, name)?
-                                .split_whitespace()
-                                .map(|s| s.parse().unwrap())
-                                .collect();
-                            airport.latitude = coords[0];
-                            airport.longitude = coords[1];
+                            if let Some(&(lat, lon)) = parse_positions(&read_text(reader, name)?).first() {
+                                airport.latitude = lat;
+                                airport.longitude = lon;
+                            }
                         }
                         QName("aixm:elevation") => {
                             airport.altitude = read_text(reader, name)?.parse()?;

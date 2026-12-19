@@ -65,13 +65,17 @@ pub struct OceanicTrack {
     /// The points of the track, in order
     pub points: Vec<TrackPoint>,
     /// Flight levels for eastbound traffic (NAT)
+    #[serde(default)]
     pub east_levels: Vec<u16>,
     /// Flight levels for westbound traffic (NAT)
+    #[serde(default)]
     pub west_levels: Vec<u16>,
     /// North American routes (NAR), from an inland fix to the oceanic entry
     /// point, e.g. `N701A`
+    #[serde(default)]
     pub nar: Vec<String>,
     /// European routes, from the oceanic exit point
+    #[serde(default)]
     pub eur: Vec<String>,
     /// Remarks attached to the track
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -443,6 +447,107 @@ pub fn fetch_faa_nat() -> Result<Vec<OceanicTrack>, ThrustError> {
             .text()?;
         parse_faa_nat(&text)
     }
+}
+
+/// The name of a point of a resolved route, if any.
+fn point_name(point: &crate::data::eurocontrol::database::ResolvedPoint) -> Option<&str> {
+    use crate::data::eurocontrol::database::ResolvedPoint;
+    match point {
+        ResolvedPoint::AirportHeliport(a) => Some(&a.icao),
+        ResolvedPoint::Navaid(n) => n.name.as_deref(),
+        ResolvedPoint::DesignatedPoint(p) => Some(&p.designator),
+        _ => None,
+    }
+}
+
+/// Expands the North Atlantic Tracks of a route (`PIKIL NATD HOIST`): the
+/// direct segment between the entry and exit points, as resolved by
+/// [`AirwayDatabase::enrich_route`](crate::data::eurocontrol::database::AirwayDatabase::enrich_route),
+/// is replaced with the points of the track valid at `when`, named after
+/// the track. Tracks not found are left direct. The named points of the
+/// tracks need no coordinates: only the points given as coordinates are
+/// added.
+pub fn expand_tracks(
+    elements: &[crate::data::field15::Field15Element],
+    mut segments: Vec<crate::data::eurocontrol::database::ResolvedRouteSegment>,
+    tracks: &[OceanicTrack],
+    when: chrono::DateTime<chrono::Utc>,
+) -> Vec<crate::data::eurocontrol::database::ResolvedRouteSegment> {
+    use crate::data::eurocontrol::database::{ResolvedPoint, ResolvedRouteSegment};
+    use crate::data::field15::{Connector, Field15Element, Point};
+
+    let names: Vec<&Field15Element> = elements
+        .iter()
+        .filter(|e| !matches!(e, Field15Element::Modifier(_)))
+        .collect();
+    let parse = |v: &Option<String>| {
+        v.as_deref()
+            .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+            .map(|t| t.with_timezone(&chrono::Utc))
+    };
+    let valid = |t: &OceanicTrack| {
+        parse(&t.valid_from).is_none_or(|from| from <= when) && parse(&t.valid_to).is_none_or(|to| when <= to)
+    };
+    // `when` is often the departure time, before the crossing: else the
+    // first track valid within the next 18 hours
+    let soon = |t: &OceanicTrack| {
+        parse(&t.valid_from).filter(|from| *from > when && *from <= when + chrono::Duration::hours(18))
+    };
+    for window in names.windows(3) {
+        let [Field15Element::Point(Point::Waypoint(entry)), Field15Element::Connector(Connector::Nat(nat)), Field15Element::Point(Point::Waypoint(exit))] =
+            window
+        else {
+            continue;
+        };
+        let ident = nat.trim_start_matches("NAT");
+        let same = |t: &&OceanicTrack| t.system == "NAT" && t.ident == ident;
+        let track = tracks.iter().filter(same).find(|t| valid(t)).or_else(|| {
+            tracks
+                .iter()
+                .filter(same)
+                .filter_map(|t| soon(t).map(|f| (f, t)))
+                .min_by_key(|(f, _)| *f)
+                .map(|(_, t)| t)
+        });
+        let Some(track) = track else {
+            continue;
+        };
+        let Some(j) = segments
+            .iter()
+            .position(|s| point_name(&s.start) == Some(entry) && point_name(&s.end) == Some(exit))
+        else {
+            continue;
+        };
+        let segment = segments[j].clone();
+        // the points of the track between the entry and exit points (the
+        // whole track when they are not on it): `DOGAL NATX BEXET` is the
+        // last segment of the track only
+        let first = track.points.iter().position(|p| p.name == *entry).map_or(0, |i| i + 1);
+        let last = track
+            .points
+            .iter()
+            .rposition(|p| p.name == *exit)
+            .unwrap_or(track.points.len());
+        let mut path = vec![segment.start.clone()];
+        for point in track.points.get(first..last.max(first)).unwrap_or_default() {
+            if let (Some(latitude), Some(longitude)) = (point.latitude, point.longitude) {
+                path.push(ResolvedPoint::Coordinates { latitude, longitude });
+            }
+        }
+        path.push(segment.end.clone());
+        let expanded: Vec<ResolvedRouteSegment> = path
+            .windows(2)
+            .map(|pair| ResolvedRouteSegment {
+                start: pair[0].clone(),
+                end: pair[1].clone(),
+                name: Some(nat.clone()),
+                altitude: segment.altitude.clone(),
+                speed: segment.speed.clone(),
+            })
+            .collect();
+        segments.splice(j..j + 1, expanded);
+    }
+    segments
 }
 
 #[cfg(test)]
