@@ -808,6 +808,17 @@ impl From<&ResolvedPoint> for Coor2D {
     }
 }
 
+/// The position of a point, if it has one.
+fn point_position(p: &ResolvedPoint) -> Option<(f64, f64)> {
+    match p {
+        ResolvedPoint::AirportHeliport(a) => Some((a.latitude, a.longitude)),
+        ResolvedPoint::Navaid(n) => Some((n.latitude, n.longitude)),
+        ResolvedPoint::DesignatedPoint(d) => Some((d.latitude, d.longitude)),
+        ResolvedPoint::Coordinates { latitude, longitude } => Some((*latitude, *longitude)),
+        ResolvedPoint::None => None,
+    }
+}
+
 impl PartialEq for ResolvedPoint {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -1016,18 +1027,11 @@ impl ResolvedRoute {
     /// The point of the route at the position of another point (less than
     /// 200 metres away), if any.
     pub fn colocated(&self, point: &ResolvedPoint) -> Option<ResolvedPoint> {
-        let position = |p: &ResolvedPoint| match p {
-            ResolvedPoint::AirportHeliport(a) => Some((a.latitude, a.longitude)),
-            ResolvedPoint::Navaid(n) => Some((n.latitude, n.longitude)),
-            ResolvedPoint::DesignatedPoint(d) => Some((d.latitude, d.longitude)),
-            ResolvedPoint::Coordinates { latitude, longitude } => Some((*latitude, *longitude)),
-            ResolvedPoint::None => None,
-        };
-        let (lat, lon) = position(point)?;
+        let (lat, lon) = point_position(point)?;
         self.segments
             .iter()
             .flat_map(|s| [&s.start, &s.end])
-            .find(|p| position(p).is_some_and(|(la, lo)| haversine(lat, lon, la, lo) < 200.))
+            .find(|p| point_position(p).is_some_and(|(la, lo)| haversine(lat, lon, la, lo) < 200.))
             .cloned()
     }
 
@@ -1042,58 +1046,57 @@ impl ResolvedRoute {
     /// The implementation uses a depth-first search (DFS) algorithm to find a path
     /// between the start and end points within the route segments.
     pub fn between(&self, start: &ResolvedPoint, end: &ResolvedPoint) -> Option<ResolvedRoute> {
-        // Build adjacency map: point -> list of (next_point, segment_index, is_forward)
-        let mut graph: HashMap<&ResolvedPoint, Vec<(&ResolvedPoint, usize, bool)>> = HashMap::new();
-
+        // The nodes of the graph are positions: the points of a route joined
+        // from several data sets (N147 of Uzbekistan, Kazakhstan and
+        // EUROCONTROL) are the same where they are less than 200 m apart
+        // (OTBOR of each data set, TRK and ELAHA).
+        let mut nodes: Vec<(f64, f64)> = vec![];
+        let find = |nodes: &[(f64, f64)], p: &ResolvedPoint| -> Option<usize> {
+            let (lat, lon) = point_position(p)?;
+            nodes.iter().position(|(la, lo)| haversine(lat, lon, *la, *lo) < 200.)
+        };
+        let mut graph: Vec<Vec<(usize, usize, bool)>> = vec![];
         for (i, segment) in self.segments.iter().enumerate() {
-            // Forward direction: start -> end
-            graph.entry(&segment.start).or_default().push((&segment.end, i, true));
-
-            // Backward direction: end -> start
-            graph.entry(&segment.end).or_default().push((&segment.start, i, false));
+            let mut node = |p: &ResolvedPoint| -> Option<usize> {
+                find(&nodes, p).or_else(|| {
+                    nodes.push(point_position(p)?);
+                    graph.push(vec![]);
+                    Some(nodes.len() - 1)
+                })
+            };
+            let (Some(a), Some(b)) = (node(&segment.start), node(&segment.end)) else {
+                continue;
+            };
+            graph[a].push((b, i, true));
+            graph[b].push((a, i, false));
         }
+        let (start, end) = (find(&nodes, start)?, find(&nodes, end)?);
 
-        // Try DFS from start to end
-        if let Some(path) = Self::dfs_helper(
-            &graph,
-            start,
-            end,
-            &mut Vec::new(),
-            &mut std::collections::HashSet::new(),
-        ) {
-            return Some(self.build_route_from_path(path));
-        }
-
-        None
-    }
-
-    fn dfs_helper<'a>(
-        graph: &HashMap<&'a ResolvedPoint, Vec<(&'a ResolvedPoint, usize, bool)>>,
-        current: &'a ResolvedPoint,
-        target: &'a ResolvedPoint,
-        path: &mut Vec<(usize, bool)>,
-        visited: &mut std::collections::HashSet<usize>,
-    ) -> Option<Vec<(usize, bool)>> {
-        if current == target {
-            return Some(path.clone());
-        }
-
-        if let Some(neighbors) = graph.get(current) {
-            for (next_point, segment_idx, is_forward) in neighbors {
-                if !visited.contains(segment_idx) {
-                    visited.insert(*segment_idx);
-                    path.push((*segment_idx, *is_forward));
-
-                    if let Some(result) = Self::dfs_helper(graph, next_point, target, path, visited) {
-                        return Some(result);
-                    }
-
-                    path.pop();
-                    visited.remove(segment_idx);
+        // the shortest path, breadth first, each node once (a depth-first
+        // search wanders along the parallel versions of the same segments)
+        let mut previous: HashMap<usize, (usize, usize, bool)> = HashMap::new();
+        let mut seen = vec![false; nodes.len()];
+        let mut queue = std::collections::VecDeque::from([start]);
+        seen[start] = true;
+        while let Some(current) = queue.pop_front() {
+            if current == end {
+                let mut path = vec![];
+                let mut node = current;
+                while let Some((before, i, forward)) = previous.get(&node) {
+                    path.push((*i, *forward));
+                    node = *before;
+                }
+                path.reverse();
+                return Some(self.build_route_from_path(path));
+            }
+            for (next, i, forward) in &graph[current] {
+                if !seen[*next] {
+                    seen[*next] = true;
+                    previous.insert(*next, (current, *i, *forward));
+                    queue.push_back(*next);
                 }
             }
         }
-
         None
     }
 
@@ -1327,21 +1330,21 @@ impl AirwayDatabase {
             if let (EnrichedCandidates::Airway((routes, _, _, _)), after_i) = i_and_after.split_first_mut().unwrap() {
                 if let Some(EnrichedCandidates::Point((before, _, _))) = before_i.last() {
                     if let Some(EnrichedCandidates::Point((after, _, _))) = after_i.first() {
-                        if let Some(before) = before.first() {
-                            if let Some(after) = after.first() {
-                                for route in routes.iter_mut() {
-                                    if let Some(trimmed) = route.between(before, after) {
-                                        *route = trimmed;
-                                        tracing::debug!(
-                                            "Trimmed airway '{}' between points {} and {}: {:?}",
-                                            route.name,
-                                            before,
-                                            after,
-                                            *route
-                                        );
-                                    }
-                                }
-                            }
+                        // the first pair of candidate points a route goes
+                        // through; the routes going through none are left out
+                        // when another one does
+                        let trimmed: Vec<Option<ResolvedRoute>> = routes
+                            .iter()
+                            .map(|route| {
+                                before
+                                    .iter()
+                                    .flat_map(|b| after.iter().map(move |a| (b, a)))
+                                    .find_map(|(b, a)| route.between(b, a))
+                            })
+                            .collect();
+                        if trimmed.iter().any(Option::is_some) {
+                            *routes = trimmed.into_iter().flatten().collect();
+                            tracing::debug!("Trimmed airways: {:?}", routes);
                         }
                     }
                 }
