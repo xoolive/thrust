@@ -1338,7 +1338,7 @@ impl AirwayDatabase {
         }
 
         // 1. For each candidate airway, retain only those that contain both the previous and next point.
-        for i in 1..resolved.len() - 1 {
+        for i in 1..resolved.len().saturating_sub(1) {
             let (before_i, i_and_after) = &mut resolved.split_at_mut(i);
             if let (EnrichedCandidates::Airway((routes, _, _, _)), after_i) = i_and_after.split_first_mut().unwrap() {
                 tracing::debug!("Filtering airway candidates: {:?}", routes);
@@ -1380,7 +1380,7 @@ impl AirwayDatabase {
         }
 
         // 4. Trim airways to the segments between the before and after points.
-        for i in 1..resolved.len() - 1 {
+        for i in 1..resolved.len().saturating_sub(1) {
             let (before_i, i_and_after) = &mut resolved.split_at_mut(i);
             if let (EnrichedCandidates::Airway((routes, _, _, _)), after_i) = i_and_after.split_first_mut().unwrap() {
                 if let Some(EnrichedCandidates::Point((before, _, _))) = before_i.last() {

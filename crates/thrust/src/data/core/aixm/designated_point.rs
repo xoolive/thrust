@@ -101,5 +101,13 @@ fn parse_designated_point<R: std::io::BufRead>(reader: &mut Reader<R>) -> Result
         }
     }
 
+    // Points of type COORD have no designator: their name is their position
+    // (490032N0021007E, the last point of KEPER9E before LFPG).
+    if point.designator.trim().is_empty() {
+        if let Some(name) = point.name.as_deref().filter(|n| !n.trim().is_empty()) {
+            point.designator = name.trim().to_string();
+        }
+    }
+
     Ok(point)
 }
