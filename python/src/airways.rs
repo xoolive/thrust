@@ -183,7 +183,12 @@ impl NasrAirwaysSource {
                 longitude: point.longitude,
             };
 
-            point_index.insert(point.identifier.to_uppercase(), record.clone());
+            // the first point of a code wins: the fixes, then the navaids,
+            // then the airports (BAF is the VOR/DME on Q448 and the FAA code
+            // of Barnes airport, KBAF), as in the field 15 index of NASR
+            point_index
+                .entry(point.identifier.to_uppercase())
+                .or_insert(record.clone());
             if let Some((base, _suffix)) = point.identifier.split_once(':') {
                 point_index.entry(base.to_uppercase()).or_insert(record);
             }
@@ -399,6 +404,70 @@ impl DdrAirwaysSource {
     }
 }
 
+/// The ATS routes of the archives of aiploader in a folder
+/// (`<root>/<country>/<date>.tar.zst`), in effect at a date (YYYY-MM-DD,
+/// today if `None`): one record per route and country (N147 in Uzbekistan
+/// and in Kazakhstan).
+#[pyclass]
+pub struct AiploaderAirwaysSource {
+    routes: Vec<AirwayRecord>,
+}
+
+#[pymethods]
+impl AiploaderAirwaysSource {
+    #[new]
+    #[pyo3(signature = (root, when=None, country=None))]
+    fn new(root: PathBuf, when: Option<String>, country: Option<String>) -> PyResult<Self> {
+        let editions = thrust::data::aiploader::at_country(&root, when.as_deref(), country.as_deref())
+            .map_err(|e| PyOSError::new_err(e.to_string()))?;
+        let mut routes = Vec::new();
+        for edition in editions {
+            let points: std::collections::HashMap<&str, &thrust::data::aiploader::Point> =
+                edition.points.iter().map(|p| (p.id.as_str(), p)).collect();
+            for route in &edition.routes {
+                let points = route
+                    .points
+                    .iter()
+                    .filter_map(|id| points.get(id.as_str()))
+                    .map(|p| AirwayPointRecord {
+                        code: p.ident.to_uppercase(),
+                        raw_code: Some(p.id.clone()),
+                        kind: match p.kind.as_str() {
+                            "waypoint" => "fix",
+                            "airport" => "airport",
+                            _ => "navaid",
+                        }
+                        .to_string(),
+                        latitude: p.latitude,
+                        longitude: p.longitude,
+                    })
+                    .collect::<Vec<_>>();
+                if points.len() > 1 {
+                    routes.push(AirwayRecord {
+                        name: route.designator.to_uppercase(),
+                        points,
+                        source: "aiploader".to_string(),
+                    });
+                }
+            }
+        }
+        Ok(Self { routes })
+    }
+
+    fn resolve_airway(&self, name: String) -> Vec<AirwayRecord> {
+        let upper = normalize_name(&name);
+        self.routes
+            .iter()
+            .filter(|route| normalize_name(&route.name) == upper)
+            .cloned()
+            .collect()
+    }
+
+    fn list_airways(&self) -> Vec<AirwayRecord> {
+        self.routes.clone()
+    }
+}
+
 pub fn init(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     let m = PyModule::new(py, "airways")?;
     m.add_class::<AirwayPointRecord>()?;
@@ -407,5 +476,6 @@ pub fn init(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     m.add_class::<NasrAirwaysSource>()?;
     m.add_class::<FaaArcgisAirwaysSource>()?;
     m.add_class::<DdrAirwaysSource>()?;
+    m.add_class::<AiploaderAirwaysSource>()?;
     Ok(m)
 }

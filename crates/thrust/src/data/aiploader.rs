@@ -169,6 +169,11 @@ pub fn editions(root: &Path) -> BTreeMap<String, Vec<(String, PathBuf)>> {
 /// country and table, the latest edition in effect having this table, or
 /// the earliest edition; with the points of each edition used.
 pub fn at(root: &Path, when: Option<&str>) -> Result<Vec<Edition>, ThrustError> {
+    at_country(root, when, None)
+}
+
+/// As [`at`], for one country only (the name of its folder) if given.
+pub fn at_country(root: &Path, when: Option<&str>, country: Option<&str>) -> Result<Vec<Edition>, ThrustError> {
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -178,7 +183,10 @@ pub fn at(root: &Path, when: Option<&str>) -> Result<Vec<Edition>, ThrustError> 
         .unwrap_or_default();
     let day = when.map(|w| w.get(..10).unwrap_or(w).to_string()).unwrap_or(today);
     let mut result = vec![];
-    for available in editions(root).into_values() {
+    for (name, available) in editions(root) {
+        if country.is_some_and(|c| c != name) {
+            continue;
+        }
         let mut order: Vec<&(String, PathBuf)> = available.iter().filter(|(d, _)| *d <= day).rev().collect();
         order.extend(available.iter().filter(|(d, _)| *d > day));
         let mut manifests: HashMap<PathBuf, Manifest> = HashMap::new();

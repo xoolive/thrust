@@ -1,4 +1,5 @@
 from .core.airways import (
+    AiploaderAirwaysSource,
     AirwayPointRecord,
     AirwayRecord,
     AixmAirwaysSource,
@@ -8,6 +9,7 @@ from .core.airways import (
 )
 
 __all__ = [
+    "AiploaderAirwaysSource",
     "AirwayPointRecord",
     "AirwayRecord",
     "AixmAirwaysSource",

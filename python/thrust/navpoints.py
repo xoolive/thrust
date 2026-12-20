@@ -1,4 +1,5 @@
 from .core.navpoints import (
+    AiploaderNavpointsSource,
     AixmNavpointsSource,
     DdrNavpointsSource,
     FaaArcgisNavpointsSource,
@@ -7,6 +8,7 @@ from .core.navpoints import (
 )
 
 __all__ = [
+    "AiploaderNavpointsSource",
     "AixmNavpointsSource",
     "DdrNavpointsSource",
     "FaaArcgisNavpointsSource",

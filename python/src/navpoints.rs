@@ -357,6 +357,87 @@ impl DdrNavpointsSource {
     }
 }
 
+/// The fixes and navaids of the archives of aiploader in a folder
+/// (`<root>/<country>/<date>.tar.zst`), in effect at a date (YYYY-MM-DD,
+/// today if `None`): the waypoints are fixes, the others navaids (their
+/// `point_type`: VOR/DME, NDB, TACAN…).
+#[pyclass]
+pub struct AiploaderNavpointsSource {
+    points: Vec<NavpointRecord>,
+}
+
+#[pymethods]
+impl AiploaderNavpointsSource {
+    #[new]
+    #[pyo3(signature = (root, when=None, country=None))]
+    fn new(root: PathBuf, when: Option<String>, country: Option<String>) -> PyResult<Self> {
+        let editions = thrust::data::aiploader::at_country(&root, when.as_deref(), country.as_deref())
+            .map_err(|e| PyOSError::new_err(e.to_string()))?;
+        let mut points: Vec<NavpointRecord> = Vec::new();
+        // the points of the editions of a country (one for its routes,
+        // another for its airports) and of neighbours (Malaysia and
+        // Singapore) are the same where they have the same identifier, kind
+        // and position
+        let mut seen = std::collections::HashSet::new();
+        for edition in editions {
+            for point in edition.points {
+                let kind = match point.kind.as_str() {
+                    "airport" => continue,
+                    "waypoint" => "fix",
+                    _ => "navaid",
+                };
+                let key = (
+                    point.ident.to_uppercase(),
+                    point.kind.clone(),
+                    (point.latitude * 1e4).round() as i64,
+                    (point.longitude * 1e4).round() as i64,
+                );
+                if !seen.insert(key) {
+                    continue;
+                }
+                points.push(NavpointRecord {
+                    code: point.ident.to_uppercase(),
+                    kind: kind.to_string(),
+                    latitude: point.latitude,
+                    longitude: point.longitude,
+                    name: point.name,
+                    identifier: Some(point.id),
+                    point_type: Some(point.kind),
+                    description: None,
+                    frequency: None,
+                    region: Some(edition.manifest.country.clone()),
+                    source: "aiploader".to_string(),
+                });
+            }
+        }
+        Ok(Self { points })
+    }
+
+    fn resolve_point(&self, code: String, kind: Option<String>) -> Vec<NavpointRecord> {
+        let upper = code.to_uppercase();
+        self.points
+            .iter()
+            .filter(|record| record.code == upper)
+            .filter(|record| match &kind {
+                Some(filter) => record.kind == filter.as_str(),
+                None => true,
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn list_points(&self, kind: Option<String>) -> Vec<NavpointRecord> {
+        self.points
+            .iter()
+            .filter(|record| match &kind {
+                Some(filter) => record.kind == filter.as_str(),
+                None => true,
+            })
+            .cloned()
+            .collect()
+    }
+}
+
 pub fn init(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     let m = PyModule::new(py, "navpoints")?;
     m.add_class::<NavpointRecord>()?;
@@ -364,5 +445,6 @@ pub fn init(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     m.add_class::<NasrNavpointsSource>()?;
     m.add_class::<FaaArcgisNavpointsSource>()?;
     m.add_class::<DdrNavpointsSource>()?;
+    m.add_class::<AiploaderNavpointsSource>()?;
     Ok(m)
 }

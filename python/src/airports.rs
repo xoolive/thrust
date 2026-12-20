@@ -112,8 +112,10 @@ impl NasrAirportsSource {
                 latitude: point.latitude,
                 longitude: point.longitude,
                 altitude: None,
-                iata: Some(point.identifier.clone().to_uppercase()),
-                icao: Some(point.identifier.to_uppercase()),
+                // one record per code: the FAA code (LAX), often the IATA
+                // code, and the ICAO code (KLAX)
+                iata: Some(point.identifier.to_uppercase()).filter(|c| c.len() == 3),
+                icao: Some(point.identifier.to_uppercase()).filter(|c| c.len() == 4),
                 name: point.name,
                 country: None,
                 source: "faa_nasr".to_string(),
@@ -128,6 +130,58 @@ impl NasrAirportsSource {
         self.airports
             .iter()
             .filter(|record| record.code == upper)
+            .cloned()
+            .collect()
+    }
+
+    fn list_airports(&self) -> Vec<AirportRecord> {
+        self.airports.clone()
+    }
+}
+
+/// The airports of the archives of aiploader in a folder
+/// (`<root>/<country>/<date>.tar.zst`), in effect at a date (YYYY-MM-DD,
+/// today if `None`).
+#[pyclass]
+pub struct AiploaderAirportsSource {
+    airports: Vec<AirportRecord>,
+}
+
+#[pymethods]
+impl AiploaderAirportsSource {
+    #[new]
+    #[pyo3(signature = (root, when=None, country=None))]
+    fn new(root: PathBuf, when: Option<String>, country: Option<String>) -> PyResult<Self> {
+        let editions = thrust::data::aiploader::at_country(&root, when.as_deref(), country.as_deref())
+            .map_err(|e| PyOSError::new_err(e.to_string()))?;
+        let mut airports: Vec<AirportRecord> = Vec::new();
+        for edition in editions {
+            for airport in edition.airports {
+                let icao = airport.icao.to_uppercase();
+                if airports.iter().any(|a| a.icao.as_deref() == Some(icao.as_str())) {
+                    continue;
+                }
+                airports.push(AirportRecord {
+                    code: icao.clone(),
+                    latitude: airport.latitude,
+                    longitude: airport.longitude,
+                    altitude: None,
+                    iata: airport.iata.map(|x| x.to_uppercase()),
+                    icao: Some(icao),
+                    name: airport.name,
+                    country: Some(edition.manifest.country.clone()),
+                    source: "aiploader".to_string(),
+                });
+            }
+        }
+        Ok(Self { airports })
+    }
+
+    fn resolve_airport(&self, code: String) -> Vec<AirportRecord> {
+        let upper = code.to_uppercase();
+        self.airports
+            .iter()
+            .filter(|record| record.code == upper || record.iata.as_deref() == Some(upper.as_str()))
             .cloned()
             .collect()
     }
@@ -289,5 +343,6 @@ pub fn init(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     m.add_class::<NasrAirportsSource>()?;
     m.add_class::<DdrAirportsSource>()?;
     m.add_class::<FaaArcgisAirportsSource>()?;
+    m.add_class::<AiploaderAirportsSource>()?;
     Ok(m)
 }
