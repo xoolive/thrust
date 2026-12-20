@@ -3,7 +3,10 @@
 //! This module provides functionality to load and query an airway database
 
 use std::hash::Hash;
-use std::{collections::HashMap, path};
+use std::{
+    collections::{HashMap, HashSet},
+    path,
+};
 
 use geodesy::prelude::*;
 use once_cell::sync::Lazy;
@@ -671,6 +674,58 @@ fn order_route_segments(segments: Vec<ResolvedRouteSegment>) -> Vec<ResolvedRout
     ordered
 }
 
+/// The segments of a route, in order along the route, from segments in any
+/// order (those of an AIXM file, kept in a hash map) and in any direction:
+/// each part of the route is walked from one of its ends (a point with a
+/// single segment), and a segment is turned around when it is walked from its
+/// end. A segment published twice (once in each direction) is kept once.
+fn chain_route_segments(segments: Vec<ResolvedRouteSegment>) -> Vec<ResolvedRouteSegment> {
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut edges: Vec<ResolvedRouteSegment> = Vec::new();
+    for segment in segments {
+        let (a, b) = (point_key(&segment.start), point_key(&segment.end));
+        if segment.start == segment.end || !seen.insert(if a < b { (a, b) } else { (b, a) }) {
+            continue;
+        }
+        edges.push(segment);
+    }
+    let mut incident: HashMap<ResolvedPoint, Vec<usize>> = HashMap::new();
+    for (i, segment) in edges.iter().enumerate() {
+        incident.entry(segment.start.clone()).or_default().push(i);
+        incident.entry(segment.end.clone()).or_default().push(i);
+    }
+    // the ends first, then any point left (a loop), sorted for a stable result
+    let mut starts: Vec<&ResolvedPoint> = incident.keys().collect();
+    starts.sort_by_key(|p| (incident[*p].len() != 1, point_key(p)));
+
+    let mut used = vec![false; edges.len()];
+    let mut ordered = Vec::with_capacity(edges.len());
+    for start in starts {
+        let mut current = start.clone();
+        while let Some(&e) = incident[&current].iter().find(|&&e| !used[e]) {
+            used[e] = true;
+            let mut segment = edges[e].clone();
+            if segment.start != current {
+                std::mem::swap(&mut segment.start, &mut segment.end);
+            }
+            current = segment.end.clone();
+            ordered.push(segment);
+        }
+    }
+    ordered
+}
+
+/// The identity of a point, as compared by `PartialEq`, for sorting.
+fn point_key(p: &ResolvedPoint) -> String {
+    match p {
+        ResolvedPoint::AirportHeliport(a) => format!("A{}", a.identifier),
+        ResolvedPoint::Navaid(n) => format!("N{}", n.identifier),
+        ResolvedPoint::DesignatedPoint(d) => format!("D{}", d.identifier),
+        ResolvedPoint::Coordinates { latitude, longitude } => format!("C{latitude},{longitude}"),
+        ResolvedPoint::None => String::new(),
+    }
+}
+
 /// The parts of a route designator, as in AIXM: `UM605` is prefix `U`,
 /// letter `M`, number `605`; `A1B` is letter `A`, number `1`, multiple `B`.
 fn route_parts(designator: &str) -> Route {
@@ -947,7 +1002,7 @@ impl ResolvedRoute {
             .map(|segment| ResolvedRouteSegment::from_db(segment, db))
             .collect::<Vec<_>>();
         ResolvedRoute {
-            segments,
+            segments: chain_route_segments(segments),
             name: format!(
                 "{}{}{}",
                 route.prefix.as_deref().unwrap_or(""),
@@ -1539,4 +1594,50 @@ fn haversine(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let dlambda = (lon2 - lon1).to_radians();
     let a = (dphi / 2.).sin().powi(2) + phi1.cos() * phi2.cos() * (dlambda / 2.).sin().powi(2);
     2. * 6_371_008.8 * a.sqrt().asin()
+}
+
+#[cfg(test)]
+mod chain_tests {
+    use super::*;
+    use crate::data::core::aixm::designated_point::DesignatedPoint;
+
+    fn point(code: &str) -> ResolvedPoint {
+        ResolvedPoint::DesignatedPoint(DesignatedPoint {
+            identifier: code.to_string(),
+            designator: code.to_string(),
+            ..Default::default()
+        })
+    }
+
+    fn segment(a: &str, b: &str) -> ResolvedRouteSegment {
+        ResolvedRouteSegment {
+            start: point(a),
+            end: point(b),
+            name: None,
+            altitude: None,
+            speed: None,
+        }
+    }
+
+    fn codes(segments: &[ResolvedRouteSegment]) -> Vec<String> {
+        let mut out = vec![point_key(&segments[0].start)[1..].to_string()];
+        for s in segments {
+            assert_eq!(point_key(&s.start)[1..], out.last().unwrap()[..]);
+            out.push(point_key(&s.end)[1..].to_string());
+        }
+        out
+    }
+
+    #[test]
+    fn segments_in_any_order_and_direction() {
+        // C-B is turned around, D-C is published in both directions
+        let segments = vec![
+            segment("D", "E"),
+            segment("C", "B"),
+            segment("A", "B"),
+            segment("C", "D"),
+            segment("D", "C"),
+        ];
+        assert_eq!(codes(&chain_route_segments(segments)), ["A", "B", "C", "D", "E"]);
+    }
 }
