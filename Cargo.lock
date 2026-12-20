@@ -4180,7 +4180,7 @@ dependencies = [
 
 [[package]]
 name = "thrust-ffi"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "serde_json",
@@ -4191,7 +4191,7 @@ dependencies = [
 
 [[package]]
 name = "thrust-py"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "numpy",
@@ -4202,7 +4202,7 @@ dependencies = [
 
 [[package]]
 name = "thrust-wasm"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "console_error_panic_hook",
@@ -4474,7 +4474,7 @@ dependencies = [
 
 [[package]]
 name = "traffic-thrust"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "chrono",
