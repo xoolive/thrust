@@ -1,7 +1,7 @@
 use pyo3::{exceptions::PyOSError, prelude::*, types::PyDict};
 use serde_json::Value;
 use std::path::PathBuf;
-use thrust::data::core::aixm::airspace::{parse_airspaces, AirspaceVolume};
+use thrust::data::core::aixm::airspace::{parse_airspaces, Airspace, AirspaceVolume};
 use thrust::data::eurocontrol::ddr::airspaces::{parse_fra_layers_path, parse_sector_layers_path, DdrSectorLayer};
 use thrust::data::faa::arcgis::{
     parse_faa_airspace_boundary, parse_faa_class_airspace, parse_faa_prohibited_airspace, parse_faa_route_airspace,
@@ -44,6 +44,34 @@ impl AirspaceRecord {
     }
 }
 
+type Volume = (Vec<(f64, f64)>, Option<f64>, Option<f64>);
+
+/// The volumes of an airspace with a boundary, its own or those of the
+/// airspaces it refers to (with the limits of the referring volume when it
+/// has some, as for a horizontal projection), in flight levels.
+fn compose_volumes(id: &str, parsed: &std::collections::HashMap<String, Airspace>, depth: usize) -> Vec<Volume> {
+    let Some(airspace) = parsed.get(id) else {
+        return vec![];
+    };
+    if depth > 8 {
+        return vec![];
+    }
+    let mut volumes = vec![];
+    for volume in &airspace.volumes {
+        let lower = AirspaceVolume::flight_level(volume.lower_limit.as_deref(), volume.lower_limit_uom.as_deref());
+        let upper = AirspaceVolume::flight_level(volume.upper_limit.as_deref(), volume.upper_limit_uom.as_deref());
+        if volume.polygon.len() >= 3 {
+            volumes.push((volume.polygon.clone(), lower, upper));
+        } else if let Some(component) = &volume.component_airspace {
+            let own = volume.lower_limit.is_some() || volume.upper_limit.is_some();
+            for (polygon, l, u) in compose_volumes(component, parsed, depth + 1) {
+                volumes.push(if own { (polygon, lower, upper) } else { (polygon, l, u) });
+            }
+        }
+    }
+    volumes
+}
+
 #[pyclass]
 pub struct AixmAirspacesSource {
     airspaces: Vec<AirspaceRecord>,
@@ -59,35 +87,23 @@ impl AixmAirspacesSource {
         let source = crate::aixm::open_source(&path, when)?;
         let parsed = parse_airspaces(source.as_ref()).map_err(|e| PyOSError::new_err(e.to_string()))?;
 
+        // the airspaces of EUROCONTROL (LFBBCTA, LFBB) are made of others
+        // (their volumes refer to the parts they are made of, with their
+        // own limits or those of the parts): the volumes with a boundary,
+        // found through these references
         let mut airspaces = Vec::new();
-        for (_id, airspace) in parsed {
-            let designator = airspace
-                .designator
-                .clone()
-                .unwrap_or_else(|| airspace.identifier.clone());
-            for volume in airspace.volumes {
-                if volume.polygon.len() < 3 {
-                    continue;
-                }
-                let coordinates = volume
-                    .polygon
-                    .into_iter()
-                    .map(|(lat, lon)| (lon, lat))
-                    .collect::<Vec<_>>();
-
+        for (id, airspace) in &parsed {
+            let Some(designator) = airspace.designator.clone() else {
+                continue; // the parts, only seen through the others
+            };
+            for (polygon, lower, upper) in compose_volumes(id, &parsed, 0) {
                 airspaces.push(AirspaceRecord {
                     designator: designator.clone(),
                     name: airspace.name.clone(),
                     type_: airspace.type_.clone(),
-                    lower: AirspaceVolume::flight_level(
-                        volume.lower_limit.as_deref(),
-                        volume.lower_limit_uom.as_deref(),
-                    ),
-                    upper: AirspaceVolume::flight_level(
-                        volume.upper_limit.as_deref(),
-                        volume.upper_limit_uom.as_deref(),
-                    ),
-                    coordinates,
+                    lower,
+                    upper,
+                    coordinates: polygon.iter().map(|(lat, lon)| (*lon, *lat)).collect(),
                     source: source.label().to_string(),
                 });
             }

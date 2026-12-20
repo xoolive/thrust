@@ -60,7 +60,11 @@ impl AirspaceVolume {
     /// A limit in flight levels (hundreds of feet), from its value and
     /// unit: FL, FT or M (metres, for metric flight levels or altitudes).
     pub fn flight_level(value: Option<&str>, uom: Option<&str>) -> Option<f64> {
-        let value = value?.trim().parse::<f64>().ok()?;
+        let value = value?.trim();
+        if value.eq_ignore_ascii_case("GND") || value.eq_ignore_ascii_case("SFC") {
+            return Some(0.0);
+        }
+        let value = value.parse::<f64>().ok()?;
         Some(match uom.map(|u| u.to_uppercase()).as_deref() {
             Some("FT") => value / 100.0,
             Some("M") => value / 0.3048 / 100.0,
