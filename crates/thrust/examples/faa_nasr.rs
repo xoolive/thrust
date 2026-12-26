@@ -1,20 +1,21 @@
-use std::{env, path::PathBuf};
+//! A summary of a NASR subscription file.
+//!
+//! cargo run --example faa_nasr -- 28DaySubscription_Effective_YYYY-MM-DD.zip
+//!
+//! (to download one: `thrust::data::faa::nasr::download_nasr(folder, airac)`,
+//! feature `net`)
+
+use std::env;
 use thrust::data::faa::nasr::{load_nasr_cycle_summary, parse_field15_data_from_nasr_zip};
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    if args.len() < 2 || args.len() > 3 {
-        eprintln!("Usage: {} <airac_code_YYCC> [output_dir]", args[0]);
+    if args.len() != 2 {
+        eprintln!("Usage: {} <28DaySubscription_Effective_YYYY-MM-DD.zip>", args[0]);
         std::process::exit(1);
     }
 
-    let airac_code = &args[1];
-    let output_dir = args
-        .get(2)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp/faa_nasr"));
-
-    match load_nasr_cycle_summary(airac_code, &output_dir) {
+    match load_nasr_cycle_summary(&args[1]) {
         Ok(summary) => {
             println!("FAA NASR cycle {}", summary.airac_code);
             println!("- effective date: {}", summary.effective_date);

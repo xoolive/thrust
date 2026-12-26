@@ -3,12 +3,12 @@
 //! each holding the baseline document of its features (an entry whose name
 //! ends with `.BASELINE`).
 //!
-//! The features are parsed by [`crate::data::core::aixm`]; this module only
+//! The features are parsed by [`crate::data::core::aixm51`]; this module only
 //! finds the documents. The parsers are provided under an open source license
 //! and can be used to read and process AIXM XML data files provided by
 //! EUROCONTROL B2B services under a specific license agreement.
 //!
-//! The submodules re-export the features of [`crate::data::core::aixm`],
+//! The submodules re-export the features of [`crate::data::core::aixm51`],
 //! with the functions parsing a zip file of each type.
 
 use std::collections::HashMap;
@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 
 use zip::read::ZipArchive;
 
-use crate::data::core::aixm::{parse_features, AixmFeature as Feature};
-pub use crate::data::core::aixm::{AixmFeature, AixmSource};
+use crate::data::core::aixm51::{parse_features, AixmFeature as Feature};
+pub use crate::data::core::aixm51::{AixmFeature, AixmSource};
 use crate::error::ThrustError;
 
 /// The label of the records built from EUROCONTROL data.
@@ -142,8 +142,8 @@ fn parse_zip_file<T: Feature, P: AsRef<Path>>(path: P) -> Result<HashMap<String,
 macro_rules! feature_module {
     ($module:ident, $feature:ident, $function:ident) => {
         pub mod $module {
-            //! Re-exports [`crate::data::core::aixm`], with the parser of a zip file.
-            pub use crate::data::core::aixm::$module::*;
+            //! Re-exports [`crate::data::core::aixm51`], with the parser of a zip file.
+            pub use crate::data::core::aixm51::$module::*;
             use crate::error::ThrustError;
             use std::collections::HashMap;
             use std::path::Path;
@@ -175,8 +175,8 @@ feature_module!(
 );
 
 pub mod airspace {
-    //! Re-exports [`crate::data::core::aixm::airspace`], with the parser of a zip file.
-    pub use crate::data::core::aixm::airspace::*;
+    //! Re-exports [`crate::data::core::aixm51::airspace`], with the parser of a zip file.
+    pub use crate::data::core::aixm51::airspace::*;
     use crate::error::ThrustError;
     use std::collections::HashMap;
     use std::path::Path;
@@ -189,8 +189,8 @@ pub mod airspace {
 }
 
 pub mod dataset {
-    //! Re-exports [`crate::data::core::aixm::dataset`], for EUROCONTROL directories.
-    pub use crate::data::core::aixm::dataset::*;
+    //! Re-exports [`crate::data::core::aixm51::dataset`], for EUROCONTROL directories.
+    pub use crate::data::core::aixm51::dataset::*;
     use crate::error::ThrustError;
     use std::collections::HashMap;
     use std::path::Path;

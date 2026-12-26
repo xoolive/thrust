@@ -6,8 +6,9 @@ use thrust::data::faa::nasr::parse_resolver_data_from_nasr_bytes;
 
 use crate::models::{
     normalize_airway_name, AirportRecord, AirspaceCompositeRecord, AirspaceLayerRecord, AirspaceRecord, AirwayRecord,
-    NavpointRecord, ProcedureRecord,
+    NavpointRecord,
 };
+use crate::procedures::Procedures;
 
 fn compose_airspace(records: Vec<AirspaceRecord>) -> Option<AirspaceCompositeRecord> {
     let first = records.first()?;
@@ -21,6 +22,8 @@ fn compose_airspace(records: Vec<AirspaceRecord>) -> Option<AirspaceCompositeRec
             lower: r.lower,
             upper: r.upper,
             coordinates: r.coordinates,
+            point: r.point,
+            radius: r.radius,
         })
         .collect();
 
@@ -38,13 +41,11 @@ pub struct NasrResolver {
     airports: Vec<AirportRecord>,
     navaids: Vec<NavpointRecord>,
     airways: Vec<AirwayRecord>,
-    procedures: Vec<ProcedureRecord>,
+    procedures: Procedures,
     airspaces: Vec<AirspaceRecord>,
     airport_index: HashMap<String, Vec<usize>>,
     navaid_index: HashMap<String, Vec<usize>>,
     airway_index: HashMap<String, Vec<usize>>,
-    sid_index: HashMap<String, Vec<usize>>,
-    star_index: HashMap<String, Vec<usize>>,
     airspace_index: HashMap<String, Vec<usize>>,
 }
 
@@ -58,16 +59,6 @@ impl NasrResolver {
         #[wasm_bindgen(unchecked_param_type = "OceanicTrack[]")] tracks: JsValue,
     ) -> Result<JsValue, JsValue> {
         crate::oceanic::resolve_tracks(tracks, &self.navaid_index, &self.navaids)
-    }
-
-    fn resolve_procedure_by_kind(&self, kind: &str, name: &str) -> Option<ProcedureRecord> {
-        let key = name.to_uppercase();
-        let idx = match kind {
-            "SID" => self.sid_index.get(&key).and_then(|v| v.first()).copied(),
-            "STAR" => self.star_index.get(&key).and_then(|v| v.first()).copied(),
-            _ => None,
-        }?;
-        self.procedures.get(idx).cloned()
     }
 
     fn enrich_route_segments_internal(&self, route: &str) -> Vec<crate::field15::RouteSegment> {
@@ -157,20 +148,10 @@ impl NasrResolver {
                 true
             };
 
-        let resolve_procedure = |kind: &str, name: &str| -> Option<&ProcedureRecord> {
-            let key = name.to_uppercase();
-            let idx = match kind {
-                "SID" => self.sid_index.get(&key).and_then(|v| v.first()).copied(),
-                "STAR" => self.star_index.get(&key).and_then(|v| v.first()).copied(),
-                _ => None,
-            }?;
-            self.procedures.get(idx)
-        };
-
         let expand_procedure_from_entry =
             |procedure_name: &str, kind: &str, entry: &WasmPoint, segs: &mut Vec<RouteSegment>| -> Option<WasmPoint> {
-                let proc = resolve_procedure(kind, procedure_name)?;
-                let pts = &proc.points;
+                let pts = self.procedures.points(kind, procedure_name)?;
+                let pts = &pts;
                 if pts.len() < 2 {
                     return None;
                 }
@@ -344,19 +325,12 @@ impl NasrResolver {
         let airports: Vec<AirportRecord> = dataset.airports.into_iter().map(Into::into).collect();
         let navaids: Vec<NavpointRecord> = dataset.navaids.into_iter().map(Into::into).collect();
         let airways: Vec<AirwayRecord> = dataset.airways.into_iter().map(Into::into).collect();
-        let procedures: Vec<ProcedureRecord> = dataset.procedures.into_iter().map(Into::into).collect();
+        let procedures = Procedures::new(dataset.procedures);
         let airspaces: Vec<AirspaceRecord> = dataset
             .airspaces
-            .into_iter()
-            .map(|a| AirspaceRecord {
-                designator: a.designator,
-                name: a.name,
-                type_: a.type_,
-                lower: a.lower,
-                upper: a.upper,
-                coordinates: a.coordinates,
-                source: "faa_nasr".to_string(),
-            })
+            .iter()
+            .filter_map(|a| a.record())
+            .map(Into::into)
             .collect();
 
         let mut airport_index: HashMap<String, Vec<usize>> = HashMap::new();
@@ -382,17 +356,6 @@ impl NasrResolver {
             airway_index.entry(a.name.to_uppercase()).or_default().push(i);
         }
 
-        let mut sid_index: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut star_index: HashMap<String, Vec<usize>> = HashMap::new();
-        for (i, p) in procedures.iter().enumerate() {
-            let key = p.name.to_uppercase();
-            match p.procedure_kind.to_uppercase().as_str() {
-                "SID" => sid_index.entry(key).or_default().push(i),
-                "STAR" => star_index.entry(key).or_default().push(i),
-                _ => {}
-            }
-        }
-
         let mut airspace_index: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, a) in airspaces.iter().enumerate() {
             airspace_index.entry(a.designator.to_uppercase()).or_default().push(i);
@@ -407,8 +370,6 @@ impl NasrResolver {
             airport_index,
             navaid_index,
             airway_index,
-            sid_index,
-            star_index,
             airspace_index,
         })
     }
@@ -433,12 +394,14 @@ impl NasrResolver {
 
     #[wasm_bindgen(unchecked_return_type = "NavpointRecord[]")]
     pub fn navaids(&self) -> Result<JsValue, JsValue> {
-        serde_wasm_bindgen::to_value(&self.navaids).map_err(|e| JsValue::from_str(&e.to_string()))
+        serde_wasm_bindgen::to_value(&crate::models::of_kind(&self.navaids, "navaid"))
+            .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     #[wasm_bindgen(unchecked_return_type = "NavpointRecord[]")]
     pub fn fixes(&self) -> Result<JsValue, JsValue> {
-        serde_wasm_bindgen::to_value(&self.navaids).map_err(|e| JsValue::from_str(&e.to_string()))
+        serde_wasm_bindgen::to_value(&crate::models::of_kind(&self.navaids, "fix"))
+            .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     #[wasm_bindgen(unchecked_return_type = "AirwayRecord[]")]
@@ -448,7 +411,7 @@ impl NasrResolver {
 
     #[wasm_bindgen(unchecked_return_type = "ProcedureRecord[]")]
     pub fn procedures(&self) -> Result<JsValue, JsValue> {
-        serde_wasm_bindgen::to_value(&self.procedures).map_err(|e| JsValue::from_str(&e.to_string()))
+        serde_wasm_bindgen::to_value(&self.procedures.records).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     #[wasm_bindgen(unchecked_return_type = "AirspaceCompositeRecord[]")]
@@ -473,27 +436,13 @@ impl NasrResolver {
 
     #[wasm_bindgen(unchecked_return_type = "NavpointRecord | undefined")]
     pub fn resolve_navaid(&self, code: String) -> Result<JsValue, JsValue> {
-        let key = code.to_uppercase();
-        let item = self
-            .navaid_index
-            .get(&key)
-            .and_then(|idx| idx.first().copied())
-            .and_then(|i| self.navaids.get(i))
-            .cloned();
-
+        let item = crate::models::find_kind(&self.navaid_index, &self.navaids, &code, "navaid");
         serde_wasm_bindgen::to_value(&item).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     #[wasm_bindgen(unchecked_return_type = "NavpointRecord | undefined")]
     pub fn resolve_fix(&self, code: String) -> Result<JsValue, JsValue> {
-        let key = code.to_uppercase();
-        let item = self
-            .navaid_index
-            .get(&key)
-            .and_then(|idx| idx.first().copied())
-            .and_then(|i| self.navaids.get(i))
-            .cloned();
-
+        let item = crate::models::find_kind(&self.navaid_index, &self.navaids, &code, "fix");
         serde_wasm_bindgen::to_value(&item).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
@@ -510,18 +459,44 @@ impl NasrResolver {
         serde_wasm_bindgen::to_value(&item).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
-    #[wasm_bindgen(unchecked_return_type = "ProcedureRecord | undefined")]
-    pub fn resolve_sid(&self, name: String) -> Result<JsValue, JsValue> {
-        let item = self.resolve_procedure_by_kind("SID", &name);
-
-        serde_wasm_bindgen::to_value(&item).map_err(|e| JsValue::from_str(&e.to_string()))
+    /// The SIDs of a designator (`LBSTA8`), at an airport, for a runway,
+    /// joined with a transition, each when given: all of them, one per
+    /// variant (runways, transition).
+    #[wasm_bindgen(unchecked_return_type = "ProcedureRecord[]")]
+    pub fn resolve_sid(
+        &self,
+        name: String,
+        airport: Option<String>,
+        runway: Option<String>,
+        transition: Option<String>,
+    ) -> Result<JsValue, JsValue> {
+        let items = self.procedures.resolve(
+            thrust::data::procedures::SID,
+            &name,
+            airport.as_deref(),
+            runway.as_deref(),
+            transition.as_deref(),
+        );
+        serde_wasm_bindgen::to_value(&items).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
-    #[wasm_bindgen(unchecked_return_type = "ProcedureRecord | undefined")]
-    pub fn resolve_star(&self, name: String) -> Result<JsValue, JsValue> {
-        let item = self.resolve_procedure_by_kind("STAR", &name);
-
-        serde_wasm_bindgen::to_value(&item).map_err(|e| JsValue::from_str(&e.to_string()))
+    /// The STARs of a designator (see `resolve_sid`).
+    #[wasm_bindgen(unchecked_return_type = "ProcedureRecord[]")]
+    pub fn resolve_star(
+        &self,
+        name: String,
+        airport: Option<String>,
+        runway: Option<String>,
+        transition: Option<String>,
+    ) -> Result<JsValue, JsValue> {
+        let items = self.procedures.resolve(
+            thrust::data::procedures::STAR,
+            &name,
+            airport.as_deref(),
+            runway.as_deref(),
+            transition.as_deref(),
+        );
+        serde_wasm_bindgen::to_value(&items).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     #[wasm_bindgen(unchecked_return_type = "AirspaceCompositeRecord | undefined")]
@@ -553,7 +528,7 @@ impl NasrResolver {
 mod tests {
     use super::*;
     use crate::field15::RouteSegment;
-    use crate::models::AirwayPointRecord;
+    use crate::procedures::{ProcedureLeg, ProcedureRecord};
 
     fn sample_resolver() -> NasrResolver {
         let airports = vec![AirportRecord {
@@ -580,6 +555,7 @@ mod tests {
                 point_type: None,
                 region: None,
                 source: "faa_nasr".to_string(),
+                ..Default::default()
             },
             NavpointRecord {
                 code: "NIMER".to_string(),
@@ -593,39 +569,31 @@ mod tests {
                 point_type: None,
                 region: None,
                 source: "faa_nasr".to_string(),
+                ..Default::default()
             },
         ];
 
-        let procedures = vec![ProcedureRecord {
-            name: "KEPER9E".to_string(),
-            source: "faa_nasr".to_string(),
-            procedure_kind: "STAR".to_string(),
-            route_class: Some("AP".to_string()),
+        let leg = |sequence: u32, fix: &str, kind: &str, latitude: f64, longitude: f64| ProcedureLeg {
+            sequence,
+            fix: Some(fix.to_string()),
+            fix_kind: Some(kind.to_string()),
+            latitude: Some(latitude),
+            longitude: Some(longitude),
+            ..Default::default()
+        };
+        let procedures = Procedures::new(vec![ProcedureRecord {
+            kind: "STAR".to_string(),
+            designator: "KEPER9E".to_string(),
             airport: Some("LFBO".to_string()),
-            points: vec![
-                AirwayPointRecord {
-                    code: "KEPER".to_string(),
-                    raw_code: "KEPER".to_string(),
-                    kind: "fix".to_string(),
-                    latitude: 44.0,
-                    longitude: 2.0,
-                },
-                AirwayPointRecord {
-                    code: "NIMER".to_string(),
-                    raw_code: "NIMER".to_string(),
-                    kind: "fix".to_string(),
-                    latitude: 44.5,
-                    longitude: 2.2,
-                },
-                AirwayPointRecord {
-                    code: "LFBO".to_string(),
-                    raw_code: "LFBO".to_string(),
-                    kind: "airport".to_string(),
-                    latitude: 43.6293,
-                    longitude: 1.363,
-                },
+            runways: vec!["14R".to_string()],
+            source: "faa_nasr".to_string(),
+            legs: vec![
+                leg(1, "KEPER", "fix", 44.0, 2.0),
+                leg(2, "NIMER", "fix", 44.5, 2.2),
+                leg(3, "LFBO", "airport", 43.6293, 1.363),
             ],
-        }];
+            ..Default::default()
+        }]);
 
         let mut airport_index = HashMap::new();
         airport_index.insert("LFBO".to_string(), vec![0]);
@@ -634,11 +602,6 @@ mod tests {
         let mut navaid_index = HashMap::new();
         navaid_index.insert("KEPER".to_string(), vec![0]);
         navaid_index.insert("NIMER".to_string(), vec![1]);
-
-        let mut sid_index = HashMap::new();
-        let mut star_index = HashMap::new();
-        sid_index.insert("FISTO5A".to_string(), vec![]);
-        star_index.insert("KEPER9E".to_string(), vec![0]);
 
         NasrResolver {
             airports,
@@ -649,8 +612,6 @@ mod tests {
             airport_index,
             navaid_index,
             airway_index: HashMap::new(),
-            sid_index,
-            star_index,
             airspace_index: HashMap::new(),
         }
     }
@@ -658,13 +619,16 @@ mod tests {
     #[test]
     fn resolve_star_returns_notebook_example_procedure() {
         let resolver = sample_resolver();
-        let proc = resolver
-            .resolve_procedure_by_kind("STAR", "KEPER9E")
-            .expect("missing procedure");
-        assert_eq!(proc.name, "KEPER9E");
-        assert_eq!(proc.procedure_kind, "STAR");
-        assert_eq!(proc.route_class.as_deref(), Some("AP"));
-        assert_eq!(proc.points.first().map(|p| p.code.as_str()), Some("KEPER"));
+        let stars = resolver
+            .procedures
+            .resolve("STAR", "KEPER9E", Some("LFBO"), Some("14R"), None);
+        assert_eq!(stars.len(), 1);
+        assert_eq!(stars[0].designator, "KEPER9E");
+        assert_eq!(stars[0].legs.first().and_then(|l| l.fix.as_deref()), Some("KEPER"));
+        assert!(resolver
+            .procedures
+            .resolve("STAR", "KEPER9E", None, Some("32"), None)
+            .is_empty());
     }
 
     #[test]

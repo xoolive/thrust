@@ -3,30 +3,37 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+import pytest
+
 from thrust.airports import AixmAirportsSource, DdrAirportsSource
 from thrust.airspaces import AixmAirspacesSource, DdrAirspacesSource
 from thrust.airways import AixmAirwaysSource, DdrAirwaysSource
 from thrust.navpoints import AixmNavpointsSource, DdrNavpointsSource
 
+#: the EUROCONTROL data tested, in $AIRAC_DATA
+AIXM_CYCLE = "eurocontrol_aixm/AIRAC_2413"
+DDR_FILE = (
+    "eurocontrol_ddr/ENV_PostOPS_AIRAC_2111_04NOV2021_With_Airspace_Closure.zip"
+)
+
+
+def _airac_data(relative: str) -> Path:
+    """A path in $AIRAC_DATA: the test is skipped without it."""
+    root = os.getenv("AIRAC_DATA")
+    if not root:
+        pytest.skip("AIRAC_DATA is not set")
+    path = Path(root).expanduser() / relative
+    if not path.exists():
+        pytest.skip(f"{path} does not exist")
+    return path
+
 
 def _aixm_path() -> Path:
-    value = os.getenv("THRUST_AIXM_PATH")
-    assert value is not None, (
-        "THRUST_AIXM_PATH must be set for Eurocontrol tests"
-    )
-    path = Path(value).expanduser()
-    assert path.exists(), f"THRUST_AIXM_PATH does not exist: {path}"
-    return path
+    return _airac_data(AIXM_CYCLE)
 
 
 def _ddr_path() -> Path:
-    value = os.getenv("THRUST_DDR_PATH")
-    assert value is not None, (
-        "THRUST_DDR_PATH must be set for Eurocontrol tests"
-    )
-    path = Path(value).expanduser()
-    assert path.exists(), f"THRUST_DDR_PATH does not exist: {path}"
-    return path
+    return _airac_data(DDR_FILE)
 
 
 def test_aixm_sources_parse_when_folder_available() -> None:

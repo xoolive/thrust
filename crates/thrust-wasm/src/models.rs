@@ -1,7 +1,5 @@
 use serde::{Deserialize, Serialize};
 use thrust::data::eurocontrol::aixm::dataset as core;
-use thrust::data::faa::arcgis as core_arcgis;
-use thrust::data::faa::nasr as core_nasr;
 
 #[derive(Clone, Debug, Serialize)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
@@ -17,21 +15,44 @@ pub struct AirportRecord {
     pub source: String,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[cfg_attr(feature = "typescript", ts(optional_fields))]
 pub struct NavpointRecord {
     pub code: String,
     pub identifier: String,
+    /// `navaid` or `fix`
     pub kind: String,
     pub name: Option<String>,
     pub latitude: f64,
     pub longitude: f64,
     pub description: Option<String>,
+    /// MHz, or kHz for an NDB; for a DME or a TACAN, the paired VHF
+    /// frequency of its channel
     pub frequency: Option<f64>,
+    /// The type as published by the source (`VOR_DME`, `RNAV Way Point`)
     pub point_type: Option<String>,
     pub region: Option<String>,
     pub source: String,
+    /// The type of the point: `VOR`, `VOR/DME`, `VORTAC`, `TACAN`, `DME`,
+    /// `NDB`, `NDB/DME`, `ILS`, `ILS/DME`, `LOC`, `LOC/DME`, `MARKER`,
+    /// `NDB/MARKER`, `VOT`; for a fix `FIX`, `WAYPOINT`, `REPORTING`,
+    /// `COORD`, `CNF`, `VFR`, `MILITARY`; or another type as published
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub r#type: Option<String>,
+    /// The channel of a DME or a TACAN (`82Y`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    /// The operational status, as published (`OPERATIONAL IFR`, `SHUTDOWN`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// The hours of service, as published (`H24`, `HO`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hours: Option<String>,
+    /// Whether the navaid is in service (undefined: unknown)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_service: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -54,19 +75,10 @@ pub struct AirwayRecord {
     pub points: Vec<AirwayPointRecord>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
-#[cfg_attr(feature = "typescript", ts(optional_fields))]
-pub struct ProcedureRecord {
-    pub name: String,
-    pub source: String,
-    pub procedure_kind: String,
-    pub route_class: Option<String>,
-    pub airport: Option<String>,
-    pub points: Vec<AirwayPointRecord>,
-}
-
-#[derive(Clone, Debug, Serialize)]
+/// A volume of an airspace; an airspace defined by a point only (model
+/// flying, parachuting… in France) has no coordinates but its `point`
+/// (longitude, latitude), with a `radius` in metres when published.
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct AirspaceRecord {
     pub designator: String,
     pub name: Option<String>,
@@ -75,6 +87,30 @@ pub struct AirspaceRecord {
     pub upper: Option<f64>,
     pub coordinates: Vec<(f64, f64)>,
     pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub point: Option<(f64, f64)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub radius: Option<f64>,
+    /// The id of the airspace in its source, when it is not its designator
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+impl From<thrust::data::records::AirspaceRecord> for AirspaceRecord {
+    fn from(value: thrust::data::records::AirspaceRecord) -> Self {
+        Self {
+            designator: value.designator,
+            name: value.name,
+            type_: value.type_,
+            lower: value.lower,
+            upper: value.upper,
+            coordinates: value.coordinates,
+            source: value.source,
+            point: value.point,
+            radius: value.radius,
+            id: value.id,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -84,6 +120,14 @@ pub struct AirspaceLayerRecord {
     pub lower: Option<f64>,
     pub upper: Option<f64>,
     pub coordinates: Vec<(f64, f64)>,
+    /// The centre (longitude, latitude) of a volume defined by a point
+    /// only, which has no coordinates
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub point: Option<(f64, f64)>,
+    /// The radius of the volume around its `point`, in metres, when
+    /// published
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub radius: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -126,6 +170,34 @@ impl From<core::NavpointRecord> for NavpointRecord {
             point_type: value.point_type,
             region: value.region,
             source: value.source,
+            r#type: value.r#type.map(|t| t.to_string()),
+            channel: value.channel,
+            status: value.status,
+            hours: value.hours,
+            in_service: value.in_service,
+        }
+    }
+}
+
+impl From<NavpointRecord> for core::NavpointRecord {
+    fn from(value: NavpointRecord) -> Self {
+        Self {
+            code: value.code,
+            identifier: value.identifier,
+            kind: value.kind,
+            name: value.name,
+            latitude: value.latitude,
+            longitude: value.longitude,
+            description: value.description,
+            frequency: value.frequency,
+            point_type: value.point_type,
+            region: value.region,
+            source: value.source,
+            r#type: value.r#type.as_deref().and_then(thrust::data::navaid::PointType::parse),
+            channel: value.channel,
+            status: value.status,
+            hours: value.hours,
+            in_service: value.in_service,
         }
     }
 }
@@ -153,149 +225,30 @@ impl From<core::AirwayRecord> for AirwayRecord {
     }
 }
 
-impl From<core_arcgis::ArcgisAirportRecord> for AirportRecord {
-    fn from(value: core_arcgis::ArcgisAirportRecord) -> Self {
-        Self {
-            code: value.code,
-            iata: value.iata,
-            icao: value.icao,
-            name: value.name,
-            latitude: value.latitude,
-            longitude: value.longitude,
-            region: value.region,
-            source: value.source,
-        }
-    }
-}
-
-impl From<core_arcgis::ArcgisNavpointRecord> for NavpointRecord {
-    fn from(value: core_arcgis::ArcgisNavpointRecord) -> Self {
-        Self {
-            code: value.code,
-            identifier: value.identifier,
-            kind: value.kind,
-            name: value.name,
-            latitude: value.latitude,
-            longitude: value.longitude,
-            description: value.description,
-            frequency: value.frequency,
-            point_type: value.point_type,
-            region: value.region,
-            source: value.source,
-        }
-    }
-}
-
-impl From<core_arcgis::ArcgisAirwayPointRecord> for AirwayPointRecord {
-    fn from(value: core_arcgis::ArcgisAirwayPointRecord) -> Self {
-        Self {
-            code: value.code,
-            raw_code: value.raw_code,
-            kind: value.kind,
-            latitude: value.latitude,
-            longitude: value.longitude,
-        }
-    }
-}
-
-impl From<core_arcgis::ArcgisAirwayRecord> for AirwayRecord {
-    fn from(value: core_arcgis::ArcgisAirwayRecord) -> Self {
-        Self {
-            name: value.name,
-            source: value.source,
-            route_class: value.route_class,
-            points: value.points.into_iter().map(Into::into).collect(),
-        }
-    }
-}
-
-impl From<core_arcgis::ArcgisAirspaceRecord> for AirspaceRecord {
-    fn from(value: core_arcgis::ArcgisAirspaceRecord) -> Self {
-        Self {
-            designator: value.designator,
-            name: value.name,
-            type_: value.type_,
-            lower: value.lower,
-            upper: value.upper,
-            coordinates: value.coordinates,
-            source: value.source,
-        }
-    }
-}
-
-impl From<core_nasr::NasrAirportRecord> for AirportRecord {
-    fn from(value: core_nasr::NasrAirportRecord) -> Self {
-        Self {
-            code: value.code,
-            iata: value.iata,
-            icao: value.icao,
-            name: value.name,
-            latitude: value.latitude,
-            longitude: value.longitude,
-            region: value.region,
-            source: value.source,
-        }
-    }
-}
-
-impl From<core_nasr::NasrNavpointRecord> for NavpointRecord {
-    fn from(value: core_nasr::NasrNavpointRecord) -> Self {
-        Self {
-            code: value.code,
-            identifier: value.identifier,
-            kind: value.kind,
-            name: value.name,
-            latitude: value.latitude,
-            longitude: value.longitude,
-            description: value.description,
-            frequency: value.frequency,
-            point_type: value.point_type,
-            region: value.region,
-            source: value.source,
-        }
-    }
-}
-
-impl From<core_nasr::NasrAirwayPointRecord> for AirwayPointRecord {
-    fn from(value: core_nasr::NasrAirwayPointRecord) -> Self {
-        Self {
-            code: value.code,
-            raw_code: value.raw_code,
-            kind: value.kind,
-            latitude: value.latitude,
-            longitude: value.longitude,
-        }
-    }
-}
-
-impl From<core_nasr::NasrAirwayRecord> for AirwayRecord {
-    fn from(value: core_nasr::NasrAirwayRecord) -> Self {
-        Self {
-            name: value.name,
-            source: value.source,
-            route_class: value.route_class,
-            points: value.points.into_iter().map(Into::into).collect(),
-        }
-    }
-}
-
-impl From<core_nasr::NasrProcedureRecord> for ProcedureRecord {
-    fn from(value: core_nasr::NasrProcedureRecord) -> Self {
-        Self {
-            name: value.name,
-            source: value.source,
-            procedure_kind: value.procedure_kind,
-            route_class: value.route_class,
-            airport: value.airport,
-            points: value.points.into_iter().map(Into::into).collect(),
-        }
-    }
-}
-
 pub(crate) fn normalize_airway_name(value: &str) -> String {
     value
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .collect::<String>()
         .to_uppercase()
+}
+
+/// The points of a kind (`fix`, `navaid`).
+pub(crate) fn of_kind<'a>(navaids: &'a [NavpointRecord], kind: &str) -> Vec<&'a NavpointRecord> {
+    navaids.iter().filter(|n| n.kind == kind).collect()
+}
+
+/// The point of a code, of a kind if any, else the first one.
+pub(crate) fn find_kind<'a>(
+    index: &std::collections::HashMap<String, Vec<usize>>,
+    navaids: &'a [NavpointRecord],
+    code: &str,
+    kind: &str,
+) -> Option<&'a NavpointRecord> {
+    let indices = index.get(&code.to_uppercase())?;
+    indices
+        .iter()
+        .filter_map(|&i| navaids.get(i))
+        .find(|r| r.kind == kind)
+        .or_else(|| indices.first().and_then(|&i| navaids.get(i)))
 }

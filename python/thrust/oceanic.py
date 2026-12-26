@@ -21,25 +21,36 @@ import urllib.request
 from typing import Any
 
 from .core.oceanic import (
+    FAA_NAT_TEXT_URL,
     FAA_NAT_URL,
+    fetch_faa_nat_with,
     parse_faa_nat,
+    parse_faa_nat_text,
     parse_nat,
     resolve_points,
 )
 
 __all__ = [
+    "FAA_NAT_TEXT_URL",
     "FAA_NAT_URL",
     "fetch_faa_nat",
+    "fetch_faa_nat_with",
     "parse_faa_nat",
+    "parse_faa_nat_text",
     "parse_nat",
     "resolve_points",
 ]
 
 
 def fetch_faa_nat(timeout: float = 60) -> list[dict[str, Any]]:
-    """Fetch and parse the current North Atlantic tracks from the FAA."""
-    request = urllib.request.Request(
-        FAA_NAT_URL, headers={"User-Agent": "thrust"}
-    )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return parse_faa_nat(response.read().decode())
+    """Fetch and parse the current North Atlantic tracks from the FAA: the
+    JSON feed (``FAA_NAT_URL``), or when it fails or has no tracks, the text
+    page (``FAA_NAT_TEXT_URL``), as the Rust ``fetch_faa_nat`` (the fallback
+    is the Rust one, the pages are fetched with urllib)."""
+
+    def get(url: str) -> str:
+        request = urllib.request.Request(url, headers={"User-Agent": "thrust"})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.read().decode()
+
+    return fetch_faa_nat_with(get)

@@ -2,7 +2,8 @@ use pyo3::{exceptions::PyOSError, prelude::*, types::PyDict};
 use serde_json::Value;
 use std::fs::File;
 use std::path::PathBuf;
-use thrust::data::core::aixm::dataset::parse_aixm_dataset;
+use thrust::data::aiploader::Edition;
+use thrust::data::core::aixm51::dataset::parse_aixm_dataset;
 use thrust::data::eurocontrol::ddr::airports::parse_airports_path;
 use thrust::data::faa::nasr::parse_field15_data_from_nasr_zip;
 
@@ -56,7 +57,8 @@ pub struct AixmAirportsSource {
 impl AixmAirportsSource {
     #[new]
     #[pyo3(signature = (path, when=None))]
-    fn new(path: PathBuf, when: Option<chrono::DateTime<chrono::Utc>>) -> PyResult<Self> {
+    fn new(path: PathBuf, when: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        let when = crate::airac::when_arg(when)?;
         let source = crate::aixm::open_source(&path, when)?;
         let airports = parse_aixm_dataset(source.as_ref())
             .map_err(|e| PyOSError::new_err(e.to_string()))?
@@ -139,9 +141,38 @@ impl NasrAirportsSource {
     }
 }
 
+/// The airports of editions of aiploader (or of an export of the SIA): the
+/// first one of each ICAO code.
+fn edition_airports(editions: &[&Edition], source: &str) -> Vec<AirportRecord> {
+    thrust::data::records::edition_records(editions, source)
+        .airports
+        .into_iter()
+        .map(|airport| AirportRecord {
+            code: airport.code,
+            latitude: airport.latitude,
+            longitude: airport.longitude,
+            altitude: None,
+            iata: airport.iata,
+            icao: airport.icao,
+            name: airport.name,
+            country: airport.region,
+            source: airport.source,
+        })
+        .collect()
+}
+
+fn resolve_in(airports: &[AirportRecord], code: &str) -> Vec<AirportRecord> {
+    let upper = code.to_uppercase();
+    airports
+        .iter()
+        .filter(|record| record.code == upper || record.iata.as_deref() == Some(upper.as_str()))
+        .cloned()
+        .collect()
+}
+
 /// The airports of the archives of aiploader in a folder
-/// (`<root>/<country>/<date>.tar.zst`), in effect at a date (YYYY-MM-DD,
-/// today if `None`).
+/// (`<root>/<country>/<date>.tar.zst`), in effect at `when` (a datetime, a
+/// date or a string; now if None).
 #[pyclass]
 pub struct AiploaderAirportsSource {
     airports: Vec<AirportRecord>,
@@ -151,39 +182,46 @@ pub struct AiploaderAirportsSource {
 impl AiploaderAirportsSource {
     #[new]
     #[pyo3(signature = (root, when=None, country=None))]
-    fn new(root: PathBuf, when: Option<String>, country: Option<String>) -> PyResult<Self> {
-        let editions = thrust::data::aiploader::at_country(&root, when.as_deref(), country.as_deref())
+    fn new(root: PathBuf, when: Option<&Bound<'_, PyAny>>, country: Option<String>) -> PyResult<Self> {
+        let when = crate::airac::when_arg(when)?;
+        let editions = thrust::data::aiploader::at_country(&root, when, country.as_deref())
             .map_err(|e| PyOSError::new_err(e.to_string()))?;
-        let mut airports: Vec<AirportRecord> = Vec::new();
-        for edition in editions {
-            for airport in edition.airports {
-                let icao = airport.icao.to_uppercase();
-                if airports.iter().any(|a| a.icao.as_deref() == Some(icao.as_str())) {
-                    continue;
-                }
-                airports.push(AirportRecord {
-                    code: icao.clone(),
-                    latitude: airport.latitude,
-                    longitude: airport.longitude,
-                    altitude: None,
-                    iata: airport.iata.map(|x| x.to_uppercase()),
-                    icao: Some(icao),
-                    name: airport.name,
-                    country: Some(edition.manifest.country.clone()),
-                    source: "aiploader".to_string(),
-                });
-            }
-        }
-        Ok(Self { airports })
+        let editions: Vec<&Edition> = editions.iter().collect();
+        Ok(Self {
+            airports: edition_airports(&editions, "aiploader"),
+        })
     }
 
     fn resolve_airport(&self, code: String) -> Vec<AirportRecord> {
-        let upper = code.to_uppercase();
-        self.airports
-            .iter()
-            .filter(|record| record.code == upper || record.iata.as_deref() == Some(upper.as_str()))
-            .cloned()
-            .collect()
+        resolve_in(&self.airports, &code)
+    }
+
+    fn list_airports(&self) -> Vec<AirportRecord> {
+        self.airports.clone()
+    }
+}
+
+/// The aerodromes of an export of the SIA (France): `path` is the zip file,
+/// or a folder of exports (the one in effect at `when`, the latest one if
+/// None).
+#[pyclass]
+pub struct SiaFranceAirportsSource {
+    airports: Vec<AirportRecord>,
+}
+
+#[pymethods]
+impl SiaFranceAirportsSource {
+    #[new]
+    #[pyo3(signature = (path, when=None))]
+    fn new(path: PathBuf, when: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        let edition = crate::aixm::sia_france_edition(&path, crate::airac::when_arg(when)?)?;
+        Ok(Self {
+            airports: edition_airports(&[&edition], thrust::data::sia_france::LABEL),
+        })
+    }
+
+    fn resolve_airport(&self, code: String) -> Vec<AirportRecord> {
+        resolve_in(&self.airports, &code)
     }
 
     fn list_airports(&self) -> Vec<AirportRecord> {
@@ -344,5 +382,6 @@ pub fn init(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     m.add_class::<DdrAirportsSource>()?;
     m.add_class::<FaaArcgisAirportsSource>()?;
     m.add_class::<AiploaderAirportsSource>()?;
+    m.add_class::<SiaFranceAirportsSource>()?;
     Ok(m)
 }

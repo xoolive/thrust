@@ -14,8 +14,8 @@ use thrust::data::eurocontrol::ddr::procedures::{
 };
 use thrust::data::eurocontrol::ddr::routes::parse_routes_dir as parse_ddr_routes_dir;
 use thrust::data::faa::nasr::{parse_field15_data_from_nasr_zip, NasrField15Index};
-use thrust::data::faa::nat::{fetch_nat_bulletin, resolve_named_points_with_nasr};
 use thrust::data::field15::{Connector, Field15Element, Field15Parser, Point};
+use thrust::data::oceanic::fetch_faa_nat;
 
 const DEFAULT_FLIGHTPLAN: &str = "N0490F360 ELCOB6B ELCOB UT300 SENLO UN502 JSY DCT LIZAD DCT MOPAT DCT LUNIG DCT MOMIN DCT PIKIL/M084F380 NATD HOIST/N0490F380 N756C ANATI/N0441F340 DCT MIVAX DCT OBTEK DCT XORLO ROCKT2";
 
@@ -71,14 +71,11 @@ fn main() {
 
     if let (Ok(euro_index), Ok(faa_data), Ok(ddr_index)) = (euro_index, faa_data, ddr_index) {
         let faa_index = NasrField15Index::from_data(&faa_data);
-        let nat_tracks = fetch_nat_bulletin()
-            .ok()
-            .map(|mut bulletin| {
-                let _ = resolve_named_points_with_nasr(&mut bulletin, &faa_data.points);
-                bulletin
-                    .tracks
+        let nat_tracks = fetch_faa_nat()
+            .map(|tracks| {
+                tracks
                     .into_iter()
-                    .map(|track| track.track_id.to_uppercase())
+                    .map(|track| track.ident.to_uppercase())
                     .collect::<HashSet<_>>()
             })
             .unwrap_or_default();

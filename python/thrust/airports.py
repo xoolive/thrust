@@ -5,6 +5,7 @@ from .core.airports import (
     DdrAirportsSource,
     FaaArcgisAirportsSource,
     NasrAirportsSource,
+    SiaFranceAirportsSource,
 )
 
 __all__ = [
@@ -14,4 +15,5 @@ __all__ = [
     "DdrAirportsSource",
     "FaaArcgisAirportsSource",
     "NasrAirportsSource",
+    "SiaFranceAirportsSource",
 ]

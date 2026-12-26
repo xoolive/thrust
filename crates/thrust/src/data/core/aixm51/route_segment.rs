@@ -66,7 +66,7 @@ pub struct RouteSegment {
 ///     _ => println!("Other point type"),
 /// }
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq, Hash)]
 pub enum PointReference {
     DesignatedPoint(String),
     Navaid(String),

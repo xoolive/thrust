@@ -2,9 +2,10 @@ use crate::error::ThrustError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[cfg(feature = "net")]
+#[cfg(all(feature = "net", not(target_arch = "wasm32")))]
 const OPENDATA_BASE: &str = "https://opendata.arcgis.com/datasets";
 
+const AIRPORTS_DATASET: &str = "e747ab91a11045e8b3f8a3efd093d3b5_0";
 const ATS_ROUTE_DATASET: &str = "acf64966af5f48a1a40fdbcb31238ba7_0";
 const DESIGNATED_POINTS_DATASET: &str = "861043a88ff4486c97c3789e7dcdccc6_0";
 const NAVAID_COMPONENTS_DATASET: &str = "c9254c171b6741d3a5e494860761443a_0";
@@ -26,7 +27,7 @@ const PROHIBITED_AIRSPACE_DATASET: &str = "354ee0c77484461198ebf728a2fca50c_0";
 ///
 /// # Example
 /// ```ignore
-/// let routes = parse_faa_ats_routes()?;
+/// let routes = fetch_faa_ats_routes()?;
 /// for route in routes {
 ///     if let Some(name) = route.properties.get("name") {
 ///         println!("Route: {}", name);
@@ -46,6 +47,7 @@ pub struct FaaFeature {
 /// GeoJSON features for a specific category of navigational or regulatory entity.
 ///
 /// # Fields
+/// - `airports`: Airports and heliports
 /// - `ats_routes`: Automatic Terminal System (ATS) routes (airways like "J500", "L738")
 /// - `designated_points`: Published waypoints and fixes (e.g., "NERTY", "ELCOB")
 /// - `navaid_components`: Radio navigation aids (VOR, NDB, etc.)
@@ -57,12 +59,13 @@ pub struct FaaFeature {
 ///
 /// # Example
 /// ```ignore
-/// let all_data = parse_all_faa_open_data()?;
+/// let all_data = read_faa_arcgis_folder("faa_arcgis")?;
 /// println!("ATS routes: {}", all_data.ats_routes.len());
 /// println!("Designated points: {}", all_data.designated_points.len());
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct FaaOpenData {
+    pub airports: Vec<FaaFeature>,
     pub ats_routes: Vec<FaaFeature>,
     pub designated_points: Vec<FaaFeature>,
     pub navaid_components: Vec<FaaFeature>,
@@ -73,134 +76,188 @@ pub struct FaaOpenData {
     pub prohibited_airspace: Vec<FaaFeature>,
 }
 
+/// The datasets of the FAA ArcGIS Open Data platform: the name of the file
+/// written by [`download_faa_arcgis`] (and read by
+/// [`read_faa_arcgis_folder`]), and the identifier of the dataset.
+pub const ARCGIS_DATASETS: [(&str, &str); 9] = [
+    ("faa_airports.json", AIRPORTS_DATASET),
+    ("faa_ats_routes.json", ATS_ROUTE_DATASET),
+    ("faa_designated_points.json", DESIGNATED_POINTS_DATASET),
+    ("faa_navaid_components.json", NAVAID_COMPONENTS_DATASET),
+    ("faa_airspace_boundary.json", AIRSPACE_BOUNDARY_DATASET),
+    ("faa_class_airspace.json", CLASS_AIRSPACE_DATASET),
+    ("faa_special_use_airspace.json", SPECIAL_USE_AIRSPACE_DATASET),
+    ("faa_route_airspace.json", ROUTE_AIRSPACE_DATASET),
+    ("faa_prohibited_airspace.json", PROHIBITED_AIRSPACE_DATASET),
+];
+
+/// The features of a GeoJSON payload.
+pub fn geojson_features(payload: &Value) -> Vec<FaaFeature> {
+    payload
+        .get("features")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .map(|feature| FaaFeature {
+                    properties: feature.get("properties").cloned().unwrap_or(Value::Null),
+                    geometry: feature.get("geometry").cloned().unwrap_or(Value::Null),
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(all(feature = "net", not(target_arch = "wasm32")))]
+fn fetch_geojson_bytes(dataset_id: &str) -> Result<Vec<u8>, ThrustError> {
+    let url = format!("{OPENDATA_BASE}/{dataset_id}.geojson");
+    Ok(reqwest::blocking::get(url)?.error_for_status()?.bytes()?.to_vec())
+}
+
 fn fetch_geojson(dataset_id: &str) -> Result<Vec<FaaFeature>, ThrustError> {
-    #[cfg(not(feature = "net"))]
+    #[cfg(not(all(feature = "net", not(target_arch = "wasm32"))))]
     {
         let _ = dataset_id;
         Err("FAA ArcGIS network fetch is disabled; enable feature 'net'".into())
     }
 
-    #[cfg(feature = "net")]
+    #[cfg(all(feature = "net", not(target_arch = "wasm32")))]
     {
-        let url = format!("{OPENDATA_BASE}/{dataset_id}.geojson");
-        let payload = reqwest::blocking::get(url)?.error_for_status()?.json::<Value>()?;
-
-        let features = payload
-            .get("features")
-            .and_then(|x| x.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .map(|feature| FaaFeature {
-                        properties: feature.get("properties").cloned().unwrap_or(Value::Null),
-                        geometry: feature.get("geometry").cloned().unwrap_or(Value::Null),
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-
-        Ok(features)
+        let payload: Value = serde_json::from_slice(&fetch_geojson_bytes(dataset_id)?)?;
+        Ok(geojson_features(&payload))
     }
 }
 
-pub fn parse_faa_ats_routes() -> Result<Vec<FaaFeature>, ThrustError> {
-    fetch_geojson(ATS_ROUTE_DATASET)
+/// Downloads the datasets of the FAA ArcGIS Open Data platform into a
+/// folder (created if needed), one GeoJSON file each (see
+/// [`ARCGIS_DATASETS`]), replacing the files there; returns their paths.
+/// Requires the feature `net`.
+pub fn download_faa_arcgis<P: AsRef<std::path::Path>>(folder: P) -> Result<Vec<std::path::PathBuf>, ThrustError> {
+    #[cfg(not(all(feature = "net", not(target_arch = "wasm32"))))]
+    {
+        let _ = folder;
+        Err("FAA ArcGIS download is disabled; enable feature 'net'".into())
+    }
+
+    #[cfg(all(feature = "net", not(target_arch = "wasm32")))]
+    {
+        let folder = folder.as_ref();
+        std::fs::create_dir_all(folder)?;
+        let mut written = Vec::new();
+        for (name, dataset) in ARCGIS_DATASETS {
+            let bytes = fetch_geojson_bytes(dataset)?;
+            let path = folder.join(name);
+            let partial = folder.join(format!("{name}.part"));
+            std::fs::write(&partial, &bytes)?;
+            std::fs::rename(&partial, &path)?;
+            written.push(path);
+        }
+        Ok(written)
+    }
 }
 
-pub fn parse_faa_designated_points() -> Result<Vec<FaaFeature>, ThrustError> {
-    fetch_geojson(DESIGNATED_POINTS_DATASET)
-}
-
-pub fn parse_faa_navaid_components() -> Result<Vec<FaaFeature>, ThrustError> {
-    fetch_geojson(NAVAID_COMPONENTS_DATASET)
-}
-
-pub fn parse_faa_airspace_boundary() -> Result<Vec<FaaFeature>, ThrustError> {
-    fetch_geojson(AIRSPACE_BOUNDARY_DATASET)
-}
-
-pub fn parse_faa_class_airspace() -> Result<Vec<FaaFeature>, ThrustError> {
-    fetch_geojson(CLASS_AIRSPACE_DATASET)
-}
-
-pub fn parse_faa_special_use_airspace() -> Result<Vec<FaaFeature>, ThrustError> {
-    fetch_geojson(SPECIAL_USE_AIRSPACE_DATASET)
-}
-
-pub fn parse_faa_route_airspace() -> Result<Vec<FaaFeature>, ThrustError> {
-    fetch_geojson(ROUTE_AIRSPACE_DATASET)
-}
-
-pub fn parse_faa_prohibited_airspace() -> Result<Vec<FaaFeature>, ThrustError> {
-    fetch_geojson(PROHIBITED_AIRSPACE_DATASET)
-}
-
-pub fn parse_all_faa_open_data() -> Result<FaaOpenData, ThrustError> {
+/// Reads the datasets of the FAA ArcGIS Open Data platform written in a
+/// folder by [`download_faa_arcgis`] (each file is optional).
+pub fn read_faa_arcgis_folder<P: AsRef<std::path::Path>>(folder: P) -> Result<FaaOpenData, ThrustError> {
+    let folder = folder.as_ref();
+    if !folder.is_dir() {
+        return Err(ThrustError::FileNotFound(format!(
+            "{}: no such folder",
+            folder.display()
+        )));
+    }
+    let read = |name: &str| -> Result<Vec<FaaFeature>, ThrustError> {
+        let path = folder.join(name);
+        if !path.exists() {
+            return Ok(vec![]);
+        }
+        let file = std::io::BufReader::new(std::fs::File::open(path)?);
+        let payload: Value = serde_json::from_reader(file)?;
+        Ok(geojson_features(&payload))
+    };
     Ok(FaaOpenData {
-        ats_routes: parse_faa_ats_routes()?,
-        designated_points: parse_faa_designated_points()?,
-        navaid_components: parse_faa_navaid_components()?,
-        airspace_boundary: parse_faa_airspace_boundary()?,
-        class_airspace: parse_faa_class_airspace()?,
-        special_use_airspace: parse_faa_special_use_airspace()?,
-        route_airspace: parse_faa_route_airspace()?,
-        prohibited_airspace: parse_faa_prohibited_airspace()?,
+        airports: read("faa_airports.json")?,
+        ats_routes: read("faa_ats_routes.json")?,
+        designated_points: read("faa_designated_points.json")?,
+        navaid_components: read("faa_navaid_components.json")?,
+        airspace_boundary: read("faa_airspace_boundary.json")?,
+        class_airspace: read("faa_class_airspace.json")?,
+        special_use_airspace: read("faa_special_use_airspace.json")?,
+        route_airspace: read("faa_route_airspace.json")?,
+        prohibited_airspace: read("faa_prohibited_airspace.json")?,
     })
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ArcgisAirportRecord {
-    pub code: String,
-    pub iata: Option<String>,
-    pub icao: Option<String>,
-    pub name: Option<String>,
-    pub latitude: f64,
-    pub longitude: f64,
-    pub region: Option<String>,
-    pub source: String,
+/// Fetches the airports (network, feature `net`).
+pub fn fetch_faa_airports() -> Result<Vec<FaaFeature>, ThrustError> {
+    fetch_geojson(AIRPORTS_DATASET)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ArcgisNavpointRecord {
-    pub code: String,
-    pub identifier: String,
-    pub kind: String,
-    pub name: Option<String>,
-    pub latitude: f64,
-    pub longitude: f64,
-    pub description: Option<String>,
-    pub frequency: Option<f64>,
-    pub point_type: Option<String>,
-    pub region: Option<String>,
-    pub source: String,
+/// Fetches the ATS routes (network, feature `net`).
+pub fn fetch_faa_ats_routes() -> Result<Vec<FaaFeature>, ThrustError> {
+    fetch_geojson(ATS_ROUTE_DATASET)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ArcgisAirwayPointRecord {
-    pub code: String,
-    pub raw_code: String,
-    pub kind: String,
-    pub latitude: f64,
-    pub longitude: f64,
+/// Fetches the designated points (network, feature `net`).
+pub fn fetch_faa_designated_points() -> Result<Vec<FaaFeature>, ThrustError> {
+    fetch_geojson(DESIGNATED_POINTS_DATASET)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ArcgisAirwayRecord {
-    pub name: String,
-    pub source: String,
-    pub route_class: Option<String>,
-    pub points: Vec<ArcgisAirwayPointRecord>,
+/// Fetches the navaid components (network, feature `net`).
+pub fn fetch_faa_navaid_components() -> Result<Vec<FaaFeature>, ThrustError> {
+    fetch_geojson(NAVAID_COMPONENTS_DATASET)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ArcgisAirspaceRecord {
-    pub designator: String,
-    pub name: Option<String>,
-    pub type_: Option<String>,
-    pub lower: Option<f64>,
-    pub upper: Option<f64>,
-    pub coordinates: Vec<(f64, f64)>,
-    pub source: String,
+/// Fetches the airspace boundaries (network, feature `net`).
+pub fn fetch_faa_airspace_boundary() -> Result<Vec<FaaFeature>, ThrustError> {
+    fetch_geojson(AIRSPACE_BOUNDARY_DATASET)
 }
+
+/// Fetches the class airspaces (network, feature `net`).
+pub fn fetch_faa_class_airspace() -> Result<Vec<FaaFeature>, ThrustError> {
+    fetch_geojson(CLASS_AIRSPACE_DATASET)
+}
+
+/// Fetches the special use airspaces (network, feature `net`).
+pub fn fetch_faa_special_use_airspace() -> Result<Vec<FaaFeature>, ThrustError> {
+    fetch_geojson(SPECIAL_USE_AIRSPACE_DATASET)
+}
+
+/// Fetches the route airspaces (network, feature `net`).
+pub fn fetch_faa_route_airspace() -> Result<Vec<FaaFeature>, ThrustError> {
+    fetch_geojson(ROUTE_AIRSPACE_DATASET)
+}
+
+/// Fetches the prohibited airspaces (network, feature `net`).
+pub fn fetch_faa_prohibited_airspace() -> Result<Vec<FaaFeature>, ThrustError> {
+    fetch_geojson(PROHIBITED_AIRSPACE_DATASET)
+}
+
+/// Fetches all the datasets, in memory (network, feature `net`); see
+/// [`download_faa_arcgis`] to keep them in a folder.
+pub fn fetch_all_faa_open_data() -> Result<FaaOpenData, ThrustError> {
+    Ok(FaaOpenData {
+        airports: fetch_faa_airports()?,
+        ats_routes: fetch_faa_ats_routes()?,
+        designated_points: fetch_faa_designated_points()?,
+        navaid_components: fetch_faa_navaid_components()?,
+        airspace_boundary: fetch_faa_airspace_boundary()?,
+        class_airspace: fetch_faa_class_airspace()?,
+        special_use_airspace: fetch_faa_special_use_airspace()?,
+        route_airspace: fetch_faa_route_airspace()?,
+        prohibited_airspace: fetch_faa_prohibited_airspace()?,
+    })
+}
+
+pub type ArcgisAirportRecord = crate::data::records::AirportRecord;
+
+/// A navigation point of the FAA open data.
+pub type ArcgisNavpointRecord = crate::data::navaid::NavpointRecord;
+
+pub type ArcgisAirwayPointRecord = crate::data::records::AirwayPointRecord;
+
+pub type ArcgisAirwayRecord = crate::data::records::AirwayRecord;
+
+pub type ArcgisAirspaceRecord = crate::data::records::AirspaceRecord;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ArcgisDataset {
@@ -210,15 +267,31 @@ pub struct ArcgisDataset {
     pub airspaces: Vec<ArcgisAirspaceRecord>,
 }
 
-pub fn parse_arcgis_features(features: &[Value]) -> ArcgisDataset {
-    let airports = arcgis_features_to_airports(features);
-    let airspaces = arcgis_features_to_airspaces(features);
+/// The navaids and fixes of features (see [`parse_arcgis_features`]),
+/// sorted by code, once each (code, type and position).
+pub fn arcgis_navpoints(features: &[Value]) -> Vec<ArcgisNavpointRecord> {
     let (fixes, mut navaids) = arcgis_features_to_navpoints(features);
-    navaids.extend(fixes.iter().cloned());
+    navaids.extend(fixes);
     navaids.sort_by(|a, b| a.code.cmp(&b.code).then(a.point_type.cmp(&b.point_type)));
     navaids.dedup_by(|a, b| {
         a.code == b.code && a.point_type == b.point_type && a.latitude == b.latitude && a.longitude == b.longitude
     });
+    navaids
+}
+
+/// The features of a folder (see [`read_faa_arcgis_folder`]), as GeoJSON
+/// features (`properties`, `geometry`).
+pub fn features_values(features: &[FaaFeature]) -> Vec<Value> {
+    features
+        .iter()
+        .map(|f| serde_json::json!({"properties": f.properties, "geometry": f.geometry}))
+        .collect()
+}
+
+pub fn parse_arcgis_features(features: &[Value]) -> ArcgisDataset {
+    let airports = arcgis_features_to_airports(features);
+    let airspaces = arcgis_features_to_airspaces(features);
+    let navaids = arcgis_navpoints(features);
     let airways = arcgis_features_to_airways(features);
 
     ArcgisDataset {
@@ -254,6 +327,32 @@ fn parse_coord(value: Option<&Value>) -> Option<f64> {
     let min = parts[1].parse::<f64>().ok()?;
     let sec = parts[2].parse::<f64>().ok()?;
     Some(sign * (deg + min / 60.0 + sec / 3600.0))
+}
+
+/// A limit of the open data of the FAA in flight levels (hundreds of
+/// feet): `<PREFIX>_VAL` in the unit of `<PREFIX>_UOM` (`FT`, `FL`; feet
+/// when missing), heights above the surface as altitudes; the surface
+/// (-9998 for a lower limit) is 0; `UNLTD` (or -9998 for an upper limit)
+/// and a limit not given are `None`.
+pub fn arcgis_flight_level(properties: &Value, prefix: &str) -> Option<f64> {
+    let code = value_to_string(properties.get(format!("{prefix}_CODE").as_str()));
+    if code.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("UNLTD")) {
+        return None;
+    }
+    let value = properties.get(format!("{prefix}_VAL").as_str()).and_then(|v| {
+        v.as_f64()
+            .or_else(|| v.as_i64().map(|n| n as f64))
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+    })?;
+    if (value + 9998.0).abs() < f64::EPSILON {
+        return if prefix == "LOWER" { Some(0.0) } else { None };
+    }
+    let uom = value_to_string(properties.get(format!("{prefix}_UOM").as_str()));
+    match uom.map(|u| u.to_uppercase()).as_deref() {
+        Some("FL") => Some(value),
+        Some("M") => Some(value / 0.3048 / 100.0),
+        _ => Some(value / 100.0),
+    }
 }
 
 fn value_to_string(v: Option<&Value>) -> Option<String> {
@@ -316,7 +415,9 @@ fn geometry_to_polygons(geometry: &Value) -> Vec<Vec<(f64, f64)>> {
     }
 }
 
-fn arcgis_features_to_airspaces(features: &[Value]) -> Vec<ArcgisAirspaceRecord> {
+/// The airspaces of features (Polygon and MultiPolygon geometries), with limits
+/// in flight levels.
+pub fn arcgis_features_to_airspaces(features: &[Value]) -> Vec<ArcgisAirspaceRecord> {
     let mut out = Vec::new();
     for feature in features {
         let properties = feature.get("properties").unwrap_or(&Value::Null);
@@ -331,15 +432,8 @@ fn arcgis_features_to_airspaces(features: &[Value]) -> Vec<ArcgisAirspaceRecord>
             .unwrap_or_else(|| "UNKNOWN".to_string());
         let name = value_to_string(properties.get("NAME"));
         let type_ = value_to_string(properties.get("TYPE_CODE"));
-        let lower =
-            value_to_f64(properties.get("LOWER_VAL")).map(|v| if (v + 9998.0).abs() < f64::EPSILON { 0.0 } else { v });
-        let upper = value_to_f64(properties.get("UPPER_VAL")).map(|v| {
-            if (v + 9998.0).abs() < f64::EPSILON {
-                f64::INFINITY
-            } else {
-                v
-            }
-        });
+        let lower = arcgis_flight_level(properties, "LOWER");
+        let upper = arcgis_flight_level(properties, "UPPER");
 
         for coords in polygons {
             if coords.len() < 3 {
@@ -353,17 +447,33 @@ fn arcgis_features_to_airspaces(features: &[Value]) -> Vec<ArcgisAirspaceRecord>
                 upper,
                 coordinates: coords,
                 source: "faa_arcgis".to_string(),
+                ..Default::default()
             });
         }
     }
     out
 }
 
+/// The fixes and navaids of the features: a navaid is the components of a
+/// navigation system (`NAVSYS_ID`: NAV_TYPE 1 NDB, 2 DME, 3 VOR, 4
+/// TACAN), its type made of theirs (`VORTAC`, `VOR/DME`, `NDB/DME`…), its
+/// frequency that of the VOR or NDB (else the frequency of the DME or
+/// TACAN), its channel that of the DME or TACAN, its hours `WKHR_CODE`;
+/// `STATUS` 1 is in service, 0 out of service.
 fn arcgis_features_to_navpoints(features: &[Value]) -> (Vec<ArcgisNavpointRecord>, Vec<ArcgisNavpointRecord>) {
+    #[derive(Default)]
+    struct Components {
+        record: Option<ArcgisNavpointRecord>,
+        // ndb, dme, vor, tacan
+        kinds: [bool; 4],
+        frequency: Option<f64>,
+        measuring_frequency: Option<f64>,
+        channel: Option<String>,
+        status: Vec<i64>,
+    }
     let mut fixes = Vec::new();
-    let mut navaid_groups: std::collections::HashMap<String, ArcgisNavpointRecord> = std::collections::HashMap::new();
-    let mut navaid_components: std::collections::HashMap<String, (bool, bool, bool, bool)> =
-        std::collections::HashMap::new();
+    let mut groups: Vec<(String, Components)> = Vec::new();
+    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
 
     for feature in features {
         let props = feature.get("properties").unwrap_or(&Value::Null);
@@ -371,83 +481,92 @@ fn arcgis_features_to_navpoints(features: &[Value]) -> (Vec<ArcgisNavpointRecord
         if ident.is_empty() {
             continue;
         }
+        let latitude = parse_coord(props.get("LATITUDE")).unwrap_or(0.0);
+        let longitude = parse_coord(props.get("LONGITUDE")).unwrap_or(0.0);
 
         if props.get("NAV_TYPE").is_some() || props.get("FREQUENCY").is_some() {
-            let latitude = parse_coord(props.get("LATITUDE")).unwrap_or(0.0);
-            let longitude = parse_coord(props.get("LONGITUDE")).unwrap_or(0.0);
             let group_key = value_to_string(props.get("NAVSYS_ID"))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| ident.clone());
-
-            navaid_groups
-                .entry(group_key.clone())
-                .or_insert_with(|| ArcgisNavpointRecord {
-                    code: ident.clone(),
-                    identifier: ident,
-                    kind: "navaid".to_string(),
-                    name: value_to_string(props.get("NAME")),
-                    latitude,
-                    longitude,
-                    description: value_to_string(props.get("NAME")),
-                    frequency: value_to_f64(props.get("FREQUENCY")),
-                    point_type: value_to_string(props.get("TYPE_CODE")),
-                    region: value_to_string(props.get("US_AREA")),
-                    source: "faa_arcgis".to_string(),
-                });
-
-            let entry = navaid_components
-                .entry(group_key)
-                .or_insert((false, false, false, false));
-            match value_to_i64(props.get("NAV_TYPE")) {
-                Some(1) => entry.0 = true,
-                Some(2) => entry.1 = true,
-                Some(3) => entry.2 = true,
-                Some(4) => entry.3 = true,
-                _ => {}
-            }
-        } else {
-            let latitude = parse_coord(props.get("LATITUDE")).unwrap_or(0.0);
-            let longitude = parse_coord(props.get("LONGITUDE")).unwrap_or(0.0);
-            fixes.push(ArcgisNavpointRecord {
+            let i = *index.entry(group_key.clone()).or_insert_with(|| {
+                groups.push((group_key, Components::default()));
+                groups.len() - 1
+            });
+            let group = &mut groups[i].1;
+            group.record.get_or_insert_with(|| ArcgisNavpointRecord {
                 code: ident.clone(),
-                identifier: ident.clone(),
-                kind: "fix".to_string(),
-                name: Some(ident),
+                identifier: ident,
+                kind: "navaid".to_string(),
+                name: value_to_string(props.get("NAME")),
                 latitude,
                 longitude,
-                description: value_to_string(props.get("REMARKS")),
-                frequency: None,
-                point_type: value_to_string(props.get("TYPE_CODE")).map(|s| s.to_uppercase()),
-                region: value_to_string(props.get("US_AREA")).or_else(|| value_to_string(props.get("STATE"))),
+                description: value_to_string(props.get("NAME")),
+                point_type: value_to_string(props.get("TYPE_CODE")),
+                region: value_to_string(props.get("US_AREA")),
+                hours: value_to_string(props.get("WKHR_CODE")),
                 source: "faa_arcgis".to_string(),
+                ..Default::default()
             });
+            let frequency = value_to_f64(props.get("FREQUENCY")).filter(|f| *f > 0.);
+            let nav_type = value_to_i64(props.get("NAV_TYPE"));
+            match nav_type {
+                Some(1) | Some(3) => group.frequency = group.frequency.or(frequency),
+                _ => group.measuring_frequency = group.measuring_frequency.or(frequency),
+            }
+            if let Some(kind @ 1..=4) = nav_type {
+                group.kinds[kind as usize - 1] = true;
+            }
+            if group.channel.is_none() {
+                group.channel =
+                    value_to_string(props.get("CHANNEL")).and_then(|c| crate::data::navaid::parse_channel(&c));
+            }
+            if let Some(status) = value_to_i64(props.get("STATUS")) {
+                group.status.push(status);
+            }
+        } else {
+            fixes.push(
+                ArcgisNavpointRecord {
+                    code: ident.clone(),
+                    identifier: ident.clone(),
+                    kind: "fix".to_string(),
+                    name: Some(ident),
+                    latitude,
+                    longitude,
+                    description: value_to_string(props.get("REMARKS")),
+                    point_type: value_to_string(props.get("TYPE_CODE")).map(|s| s.to_uppercase()),
+                    region: value_to_string(props.get("US_AREA")).or_else(|| value_to_string(props.get("STATE"))),
+                    source: "faa_arcgis".to_string(),
+                    ..Default::default()
+                }
+                .normalized(),
+            );
         }
     }
 
-    let mut navaids: Vec<ArcgisNavpointRecord> = navaid_groups
+    let mut navaids: Vec<ArcgisNavpointRecord> = groups
         .into_iter()
-        .map(|(group_key, mut record)| {
-            if let Some((has_ndb, has_dme, has_vor, has_tacan)) = navaid_components.get(&group_key).copied() {
-                record.point_type = Some(
-                    if has_vor && has_tacan {
-                        "VORTAC"
-                    } else if has_vor && has_dme {
-                        "VOR_DME"
-                    } else if has_vor {
-                        "VOR"
-                    } else if has_tacan {
-                        "TACAN"
-                    } else if has_dme {
-                        "DME"
-                    } else if has_ndb {
-                        "NDB"
-                    } else {
-                        record.point_type.as_deref().unwrap_or("NAVAID")
-                    }
-                    .to_string(),
-                );
+        .filter_map(|(_, group)| {
+            let mut record = group.record?;
+            let [ndb, dme, vor, tacan] = group.kinds;
+            let kind = match (ndb, dme, vor, tacan) {
+                (_, _, true, true) => Some("VORTAC"),
+                (_, true, true, _) => Some("VOR_DME"),
+                (_, _, true, _) => Some("VOR"),
+                (true, true, _, _) => Some("NDB_DME"),
+                (_, _, _, true) => Some("TACAN"),
+                (_, true, _, _) => Some("DME"),
+                (true, _, _, _) => Some("NDB"),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                record.point_type = Some(kind.to_string());
             }
-            record
+            record.frequency = group.frequency.or(group.measuring_frequency);
+            record.channel = group.channel;
+            if !group.status.is_empty() {
+                record.in_service = Some(group.status.iter().all(|s| *s == 1));
+            }
+            Some(record.normalized())
         })
         .collect();
     navaids.sort_by(|a, b| a.code.cmp(&b.code));
@@ -497,7 +616,9 @@ fn arcgis_features_to_airports(features: &[Value]) -> Vec<ArcgisAirportRecord> {
     airports
 }
 
-fn arcgis_features_to_airways(features: &[Value]) -> Vec<ArcgisAirwayRecord> {
+/// The ATS routes of features: their points resolved through the designated
+/// points and navaids of the features (`STARTPT_ID`, `ENDPT_ID`).
+pub fn arcgis_features_to_airways(features: &[Value]) -> Vec<ArcgisAirwayRecord> {
     let mut grouped: std::collections::HashMap<String, Vec<ArcgisAirwayPointRecord>> = std::collections::HashMap::new();
     let mut point_id_to_ident: std::collections::HashMap<String, String> = std::collections::HashMap::new();
 
@@ -589,4 +710,24 @@ fn arcgis_features_to_airways(features: &[Value]) -> Vec<ArcgisAirwayRecord> {
             points,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod flight_level_tests {
+    use super::arcgis_flight_level;
+    use serde_json::json;
+
+    #[test]
+    fn limits_in_flight_levels() {
+        let p = json!({"UPPER_VAL": "4500", "UPPER_UOM": "FT", "LOWER_VAL": 0, "LOWER_UOM": "FT"});
+        assert_eq!(arcgis_flight_level(&p, "UPPER"), Some(45.0));
+        assert_eq!(arcgis_flight_level(&p, "LOWER"), Some(0.0));
+        let p = json!({"UPPER_VAL": 270, "UPPER_UOM": "FL", "LOWER_VAL": -9998});
+        assert_eq!(arcgis_flight_level(&p, "UPPER"), Some(270.0));
+        assert_eq!(arcgis_flight_level(&p, "LOWER"), Some(0.0));
+        let p = json!({"UPPER_CODE": "UNLTD", "LOWER_VAL": 180, "LOWER_UOM": "FL"});
+        assert_eq!(arcgis_flight_level(&p, "UPPER"), None);
+        assert_eq!(arcgis_flight_level(&p, "LOWER"), Some(180.0));
+        assert_eq!(arcgis_flight_level(&json!({"UPPER_VAL": -9998}), "UPPER"), None);
+    }
 }

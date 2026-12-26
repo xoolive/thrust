@@ -24,7 +24,7 @@ use std::sync::Arc;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use zip::read::ZipArchive;
 
-use crate::data::core::aixm::{document_feature, AixmSource};
+use crate::data::core::aixm51::{document_feature, AixmSource};
 use crate::error::ThrustError;
 
 /// The label of the records built from the AIP data set of China.
@@ -231,13 +231,12 @@ impl EaipChinaArchives {
     }
 
     /// The archive in effect at a time: the latest effective time before it,
-    /// in its latest version.
+    /// in its latest version; before them all, the earliest one (see
+    /// [`crate::data::airac::select`]).
     pub fn at(&self, when: DateTime<Utc>) -> Result<EaipChinaArchive, ThrustError> {
-        self.archives
-            .iter()
-            .rfind(|(metadata, _)| metadata.effective.is_some_and(|t| t <= when))
-            .ok_or_else(|| ThrustError::InvalidData(format!("no AIP data set of China in effect at {when}")))
-            .and_then(|(_, path)| EaipChinaArchive::open(path))
+        crate::data::airac::select(&self.archives, Some(when), |(metadata, _)| metadata.effective)
+            .ok_or_else(|| ThrustError::InvalidData("no AIP data set of China".to_string()))
+            .and_then(|selected| EaipChinaArchive::open(&selected.entry.1))
     }
 
     /// The latest archive (effective time, then version).

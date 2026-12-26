@@ -153,7 +153,9 @@ EUROCONTROL AIXM and DDR data resolver.
 **Static Methods:**
 - `fromDdrArchive(zipData: Uint8Array): EurocontrolResolver` — Create from DDR archive
 - `fromDdrFolder(payload: Record<string, Uint8Array>): EurocontrolResolver` — Create from DDR folder payload
-- `fromEaipChinaArchive(fileName: string, zipData: Uint8Array): EurocontrolResolver` — Create from an archive of the AIP data set of China (AIXM 5.1.1)
+- `fromSiaFrance(fileName: string, zipData: Uint8Array): EurocontrolResolver` — Create from an export of the SIA (France, `export_xml_bd_sia_*.zip`, AIXM 4.5): airports, points (navaids and fixes), routes and airspaces, one layer per volume (the airspaces defined by a point only have a `point` and no coordinates)
+- `fromEaipChinaArchive(fileName: string, zipData: Uint8Array): EurocontrolResolver` — Create from an archive of the AIP data set of China (AIXM 5.1.1): airports, points, routes and airspaces (one layer per volume, limits in flight levels)
+- `fromAiploaderArchive(archive: Uint8Array): EurocontrolResolver` — Create from an archive of aiploader (`france/2026-11-26.tar.zst`): its airspaces only, one layer per volume, limits in flight levels (heights above the surface taken as altitudes, `UNL` undefined)
 
 **Instance Methods:**
 - `parse_airports(zipData: Uint8Array): void` — Parse AIXM airports
@@ -224,10 +226,29 @@ python -m http.server 8000 -d crates/thrust-wasm/pkg
 ```
 
 ### Run Tests
+The tests load the package built for the web in `pkg/`:
 ```bash
+wasm-pack build crates/thrust-wasm --target web --release --no-opt
 cd crates/thrust-wasm/tests-ts
+npm ci
+npm run lint && npm run typecheck && npm run typecheck:package
 npm test
 ```
+
+On macOS, the C code of a dependency (zstd) needs the LLVM of Homebrew to
+build for WebAssembly: prefix `wasm-pack` with
+`CC_wasm32_unknown_unknown=$(brew --prefix llvm)/bin/clang AR_wasm32_unknown_unknown=$(brew --prefix llvm)/bin/llvm-ar`.
+
+The tests read `AIRAC_DATA`, the folder of the AIRAC data sets, one sub-folder per
+source: `faa_arcgis/` (`faa_airports.json`…), `faa_nasr/`
+(`28DaySubscription_Effective_*.zip`, the latest one is used),
+`eurocontrol_aixm/AIRAC_2413/`, `eurocontrol_ddr/` (the DDR zip of
+AIRAC 2111), `eaipchina/`, `aiploader/`, `sia_france/`. It is read from the
+environment or from the `.env` file of the workspace (Rust, TypeScript). A
+test is skipped when its data is missing (the TypeScript tests fail); with
+`AIRAC_TEST_DOWNLOAD=1`, the FAA data missing are downloaded there first
+(`net` feature for Rust). The test of `fromSiaFrance` reads the latest
+`export_xml_bd_sia_*.zip` of `sia_france/`, and is skipped without one.
 
 ## Data Format Reference
 

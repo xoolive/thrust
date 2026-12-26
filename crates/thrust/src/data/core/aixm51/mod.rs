@@ -29,6 +29,7 @@ pub mod route;
 pub mod route_segment;
 pub mod standard_instrument_arrival;
 pub mod standard_instrument_departure;
+pub mod terminal_leg;
 
 /// Opens AIXM data: a directory of EUROCONTROL zip files, an archive of the
 /// AIP data set of China, or a directory of such archives (the archive in

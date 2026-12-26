@@ -143,15 +143,157 @@ export type ArcgisFeatureCollectionInput = { features?: Array<JsonValue> | null,
 
 export type AirportRecord = { code: string, iata?: string, icao?: string, name?: string, latitude: number, longitude: number, region?: string, source: string, };
 
-export type NavpointRecord = { code: string, identifier: string, kind: string, name?: string, latitude: number, longitude: number, description?: string, frequency?: number, point_type?: string, region?: string, source: string, };
+export type NavpointRecord = { code: string, identifier: string,
+/**
+ * `navaid` or `fix`
+ */
+kind: string, name?: string, latitude: number, longitude: number, description?: string,
+/**
+ * MHz, or kHz for an NDB; for a DME or a TACAN, the paired VHF
+ * frequency of its channel
+ */
+frequency?: number,
+/**
+ * The type as published by the source (`VOR_DME`, `RNAV Way Point`)
+ */
+point_type?: string, region?: string, source: string,
+/**
+ * The type of the point: `VOR`, `VOR/DME`, `VORTAC`, `TACAN`, `DME`,
+ * `NDB`, `NDB/DME`, `ILS`, `ILS/DME`, `LOC`, `LOC/DME`, `MARKER`,
+ * `NDB/MARKER`, `VOT`; for a fix `FIX`, `WAYPOINT`, `REPORTING`,
+ * `COORD`, `CNF`, `VFR`, `MILITARY`; or another type as published
+ */
+type?: string,
+/**
+ * The channel of a DME or a TACAN (`82Y`)
+ */
+channel?: string,
+/**
+ * The operational status, as published (`OPERATIONAL IFR`, `SHUTDOWN`)
+ */
+status?: string,
+/**
+ * The hours of service, as published (`H24`, `HO`)
+ */
+hours?: string,
+/**
+ * Whether the navaid is in service (undefined: unknown)
+ */
+in_service?: boolean, };
 
 export type AirwayPointRecord = { code: string, raw_code: string, kind: string, latitude: number, longitude: number, };
 
 export type AirwayRecord = { name: string, source: string, route_class?: string, points: Array<AirwayPointRecord>, };
 
-export type ProcedureRecord = { name: string, source: string, procedure_kind: string, route_class?: string, airport?: string, points: Array<AirwayPointRecord>, };
+/**
+ * A constraint on the altitude or on the speed at a point (or along a leg):
+ * `condition` is `at`, `at_or_above` (`lower` only), `at_or_below`
+ * (`upper` only) or `between` (`lower` and `upper`); `None` when the text
+ * as published could not be read. `unit` is `FT`, `FL` or `M` for an
+ * altitude, `KT` or `KMH` for a speed.
+ */
+export type Constraint = { condition?: string, lower?: number, upper?: number, unit?: string,
+/**
+ * The constraint as published (`+FL160`, `-7000 +4000`, `GND/FL250`)
+ */
+text: string, };
 
-export type AirspaceLayerRecord = { lower?: number, upper?: number, coordinates: Array<[number, number]>, };
+/**
+ * A leg of a procedure, in the order of flight: the point it ends at
+ * (`fix`, with its position; none for a leg ending at an altitude, `CA`
+ * or `VA`), and its attributes as published. A procedure with points only
+ * (DDR, FAA NASR) has one leg per point, without attributes.
+ */
+export type ProcedureLeg = {
+/**
+ * The rank of the leg in the procedure, from 1
+ */
+sequence: number,
+/**
+ * The ARINC 424 path terminator (`IF`, `TF`, `CA`, `DF`, `VA`…)
+ */
+path_terminator?: string, fix?: string,
+/**
+ * `fix`, `navaid` or `airport`
+ */
+fix_kind?: string, latitude?: number, longitude?: number, altitude?: Constraint, speed?: Constraint,
+/**
+ * The course (degrees, magnetic as published)
+ */
+course?: number,
+/**
+ * `L` (left) or `R` (right)
+ */
+turn?: string, fly_over: boolean,
+/**
+ * A leg of the missed approach
+ */
+missed: boolean,
+/**
+ * The navigation specification (`RNAV1`, `RNP1`)
+ */
+navigation?: string,
+/**
+ * The length of the leg (NM)
+ */
+distance?: number,
+/**
+ * The centre of the arc of a radius to fix leg (`RF`), and its radius (NM)
+ */
+center?: string, radius?: number,
+/**
+ * The time of the leg (minutes; the outbound leg of a holding)
+ */
+time?: number,
+/**
+ * As published (`or by ATC`)
+ */
+remarks?: string, };
+
+/**
+ * A procedure (SID or STAR), or one of its variants: for runways, and the
+ * main part of the procedure or one of its transitions (see the module).
+ */
+export type ProcedureRecord = {
+/**
+ * `SID` or `STAR`
+ */
+kind: string,
+/**
+ * The designator as published (`IDKEX5Y`, `OSHIMA1A`)
+ */
+designator: string,
+/**
+ * The designator of the navigation databases (six characters at
+ * most), when it differs from `designator`: `IDKE5Y`, `XAC1A`
+ */
+database_designator?: string,
+/**
+ * The ICAO code of the airport, if known
+ */
+airport?: string,
+/**
+ * The runways the procedure is published for (`34L`); empty when the
+ * source does not say (EUROCONTROL, DDR) or for a transition
+ */
+runways: Array<string>,
+/**
+ * The name of the transition, for a transition (or a procedure joined
+ * with its transition)
+ */
+transition?: string, source: string, legs: Array<ProcedureLeg>, };
+
+export type AirspaceLayerRecord = { lower?: number, upper?: number, coordinates: Array<[number, number]>,
+/**
+ * The centre (longitude, latitude) of a volume defined by a point
+ * only, which has no coordinates
+ */
+point?: [number, number],
+/**
+ * The radius of the volume around its `point`, in metres, when
+ * published
+ */
+radius?: number, };
 
 export type AirspaceCompositeRecord = { designator: string, name?: string, type_?: string, layers: Array<AirspaceLayerRecord>, source: string, };
 

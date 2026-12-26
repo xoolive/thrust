@@ -5,6 +5,10 @@ from .core.navpoints import (
     FaaArcgisNavpointsSource,
     NasrNavpointsSource,
     NavpointRecord,
+    SiaFranceNavpointsSource,
+    channel_frequency,
+    completed,
+    frequency_channel,
 )
 
 __all__ = [
@@ -14,4 +18,8 @@ __all__ = [
     "FaaArcgisNavpointsSource",
     "NasrNavpointsSource",
     "NavpointRecord",
+    "SiaFranceNavpointsSource",
+    "channel_frequency",
+    "completed",
+    "frequency_channel",
 ]

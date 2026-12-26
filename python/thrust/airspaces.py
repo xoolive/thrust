@@ -1,4 +1,5 @@
 from .core.airspaces import (
+    AiploaderAirspacesSource,
     AirspaceRecord,
     AixmAirspacesSource,
     AixmFraAirspacesSource,
@@ -6,9 +7,11 @@ from .core.airspaces import (
     DdrFraAirspacesSource,
     FaaAirspacesSource,
     NasrAirspacesSource,
+    SiaFranceAirspacesSource,
 )
 
 __all__ = [
+    "AiploaderAirspacesSource",
     "AirspaceRecord",
     "AixmAirspacesSource",
     "AixmFraAirspacesSource",
@@ -16,4 +19,5 @@ __all__ = [
     "DdrFraAirspacesSource",
     "FaaAirspacesSource",
     "NasrAirspacesSource",
+    "SiaFranceAirspacesSource",
 ]

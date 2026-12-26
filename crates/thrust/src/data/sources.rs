@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 
-use crate::data::airac::{airac_code_from_date, effective_date_from_airac_code};
+use crate::data::airac::{airac_code_from_date, day_start, effective_date_from_airac_code, select};
 use crate::data::eaipchina::{ArchiveMetadata, EaipChinaArchives};
 use crate::data::eurocontrol::database::AirwayDatabase;
 use crate::error::ThrustError;
@@ -38,7 +38,8 @@ pub struct SelectedSource {
 /// The EUROCONTROL AIXM folder to read: `path` itself (a folder of AIXM zip
 /// files), or in a folder of such folders (`AIRAC_2612`), the cycle `airac`,
 /// or the one in effect at `when`, or the latest one. A cycle missing is
-/// replaced by the closest one (`exact` is then false).
+/// replaced by the latest one before it, else the earliest one (`exact` is
+/// then false), as [`select`] does.
 pub fn eurocontrol_cycle(
     path: &Path,
     airac: Option<&str>,
@@ -76,19 +77,18 @@ pub fn eurocontrol_cycle(
         let (cycle, path) = cycles.pop().expect("not empty");
         return Ok(selected(path, Some(cycle), true));
     };
-    if let Some((cycle, path)) = cycles.iter().find(|(c, _)| *c == wanted) {
-        return Ok(selected(path.clone(), Some(cycle.clone()), true));
-    }
-    let target = effective_date_from_airac_code(&wanted)?;
-    let (cycle, path) = cycles
-        .into_iter()
-        .min_by_key(|(cycle, _)| {
-            effective_date_from_airac_code(cycle)
-                .map(|date| (date - target).num_days().abs())
-                .unwrap_or(i64::MAX)
-        })
-        .expect("not empty");
-    Ok(selected(path, Some(cycle), false))
+    // the cycle in effect at the start of the cycle wanted (see
+    // `airac::select`): the cycle itself, else the latest one before it,
+    // else the earliest one
+    let target = day_start(effective_date_from_airac_code(&wanted)?);
+    let chosen = select(&cycles, Some(target), |(cycle, _)| {
+        effective_date_from_airac_code(cycle).ok().map(day_start)
+    })
+    .expect("not empty")
+    .entry
+    .clone();
+    let exact = chosen.0 == wanted;
+    Ok(selected(chosen.1, Some(chosen.0), exact))
 }
 
 /// The archive of the AIP data set of China to read: `path` itself, or in a
@@ -108,25 +108,15 @@ pub fn eaipchina_archive(path: &Path, when: Option<DateTime<Utc>>) -> Result<Sel
         return Ok(selected(path.to_path_buf(), airac, true));
     }
     let archives = EaipChinaArchives::open(path)?.list();
-    let (first, last) = match (archives.first(), archives.last()) {
-        (Some(first), Some(last)) => (first, last),
-        _ => {
-            return Err(ThrustError::FileNotFound(format!(
-                "no AIP data set of China in {}",
-                path.display()
-            )))
-        }
-    };
-    let Some(when) = when else {
-        return Ok(selected(last.1.clone(), last.0.airac.clone(), true));
-    };
-    match archives
-        .iter()
-        .rfind(|(metadata, _)| metadata.effective.is_some_and(|t| t <= when))
-    {
-        Some((metadata, path)) => Ok(selected(path.clone(), metadata.airac.clone(), true)),
-        None => Ok(selected(first.1.clone(), first.0.airac.clone(), false)),
+    if archives.is_empty() {
+        return Err(ThrustError::FileNotFound(format!(
+            "no AIP data set of China in {}",
+            path.display()
+        )));
     }
+    let chosen = select(&archives, when, |(metadata, _)| metadata.effective).expect("not empty");
+    let (metadata, path) = chosen.entry;
+    Ok(selected(path.clone(), metadata.airac.clone(), chosen.in_effect))
 }
 
 /// The editions of aiploader in effect at a date (see
@@ -161,38 +151,29 @@ pub fn aiploader_editions(root: &Path, when: Option<DateTime<Utc>>) -> Option<Se
 }
 
 /// The NASR subscription file in effect at a date: the file itself, or in a
-/// folder the latest `*_Effective_YYYY-MM-DD.zip` before the date (or the
-/// earliest one).
+/// folder the one chosen by [`crate::data::faa::nasr::NasrFiles::select`]
+/// (`exact` false before them all).
 pub fn nasr_file(path: &Path, when: Option<DateTime<Utc>>) -> Option<SelectedSource> {
-    let source = |file: PathBuf, effective: Option<String>, exact: bool| SelectedSource {
-        family: "faa".to_string(),
-        label: "faa_nasr".to_string(),
-        path: file,
-        airac: effective,
-        exact,
+    use crate::data::faa::nasr::{nasr_effective_date, NasrFiles};
+    let source = |file: PathBuf, exact: bool| {
+        let name = file
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        SelectedSource {
+            family: "faa".to_string(),
+            label: "faa_nasr".to_string(),
+            airac: nasr_effective_date(&name).map(|d| d.to_string()),
+            path: file,
+            exact,
+        }
     };
     if path.is_file() {
-        return Some(source(path.to_path_buf(), None, true));
+        return Some(source(path.to_path_buf(), true));
     }
-    let mut files: Vec<(String, PathBuf)> = std::fs::read_dir(path)
-        .ok()?
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().to_string();
-            let date = name.strip_suffix(".zip")?.rsplit('_').next()?.to_string();
-            chrono::NaiveDate::parse_from_str(&date, "%Y-%m-%d").ok()?;
-            Some((date, entry.path()))
-        })
-        .collect();
-    files.sort();
-    let day = when.map(|t| t.format("%Y-%m-%d").to_string());
-    let before = files.iter().rfind(|(d, _)| day.as_ref().is_none_or(|day| d <= day));
-    match before {
-        Some((date, file)) => Some(source(file.clone(), Some(date.clone()), true)),
-        None => files
-            .first()
-            .map(|(date, file)| source(file.clone(), Some(date.clone()), false)),
-    }
+    let files = NasrFiles::open(path).ok()?;
+    let selected = files.select(when)?;
+    Some(source(selected.entry.1.clone(), selected.in_effect))
 }
 
 /// Where the AIRAC data of each provider is, and the data read so far.
@@ -283,7 +264,6 @@ impl AiracSources {
         if let Some(database) = self.merged.lock().expect("lock").get(&keys) {
             return Ok(database.clone());
         }
-        let day = when.map(|t| t.format("%Y-%m-%d").to_string());
         let mut sets = Vec::new();
         for (source, key) in selected.iter().zip(&keys) {
             let cached = self.read.lock().expect("lock").get(key).cloned();
@@ -291,7 +271,7 @@ impl AiracSources {
                 Some(database) => database,
                 None => {
                     let database = Arc::new(match source.family.as_str() {
-                        "aiploader" => AirwayDatabase::from_aiploader(&source.path, day.as_deref())?,
+                        "aiploader" => AirwayDatabase::from_aiploader(&source.path, when)?,
                         "faa" => AirwayDatabase::from_nasr(&source.path)?,
                         _ => AirwayDatabase::new(&source.path)?,
                     });

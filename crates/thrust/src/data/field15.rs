@@ -847,6 +847,24 @@ impl Field15Parser {
 
     /// Check if a token is a procedure (SID/STAR)
     fn is_procedure(token: &str) -> bool {
+        // letters, one or two digits, maybe a letter (the forms of the
+        // coded designators, and of the published names): a navaid and a
+        // number (GTC1, NIIGATA ONE DEPARTURE; FERN7, BACH2), two letters
+        // (AG1E, AB5W), two digits (BCN50, ADA11), a published name of six
+        // letters (KURUME5); an airway is never first nor last in a route
+        {
+            let letters = token.bytes().take_while(|b| b.is_ascii_uppercase()).count();
+            let rest = &token.as_bytes()[letters..];
+            let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+            let suffix = &rest[digits..];
+            if (2..=6).contains(&letters)
+                && (1..=2).contains(&digits)
+                && (suffix.is_empty() || (suffix.len() == 1 && suffix[0].is_ascii_uppercase()))
+                && token.len() >= 4
+            {
+                return true;
+            }
+        }
         // [A-Z]{3}[0-9]{1,2}[A-Z]
         if token.len() >= 5 && token.len() <= 7 {
             let bytes = token.as_bytes();
@@ -951,6 +969,12 @@ mod tests {
         assert!(Field15Parser::is_procedure("LACOU5A"));
         assert!(Field15Parser::is_procedure("ROXOG1H"));
         assert!(Field15Parser::is_procedure("RANUX3D"));
+        // the published and the coded designators (China, Japan)
+        for name in [
+            "IDKEX5Y", "IDKE5Y", "OSHIMA1A", "XAC1A", "GTC1", "KURUME5", "FERN7", "AG1E", "BCN50", "ADA11",
+        ] {
+            assert!(Field15Parser::is_procedure(name), "{name}");
+        }
         assert!(!Field15Parser::is_procedure("LACOU"));
         assert!(!Field15Parser::is_procedure("CNA"));
     }

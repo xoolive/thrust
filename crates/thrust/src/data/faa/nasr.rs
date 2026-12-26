@@ -3,12 +3,10 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg(feature = "net")]
+#[cfg(all(not(target_arch = "wasm32"), feature = "net"))]
 use std::fs;
 use std::fs::File;
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg(feature = "net")]
+#[cfg(all(not(target_arch = "wasm32"), feature = "net"))]
 use std::io::Write;
 use std::io::{BufRead, BufReader, Cursor};
 use std::path::{Path, PathBuf};
@@ -59,7 +57,7 @@ pub struct NasrCycleSummary {
     pub airac_code: String,
     /// Effective date in YYYY-MM-DD format
     pub effective_date: String,
-    /// Local path to the downloaded NASR ZIP file
+    /// Path to the NASR ZIP file
     pub zip_path: String,
     /// List of files contained in the archive
     pub files: Vec<NasrFileSummary>,
@@ -88,6 +86,15 @@ pub struct NasrPoint {
     pub point_type: Option<String>,
     /// ICAO region code
     pub region: Option<String>,
+    /// The channel of a DME or a TACAN (`CHAN`)
+    #[serde(default)]
+    pub channel: Option<String>,
+    /// The status of a navaid (`NAV_STATUS`: `OPERATIONAL IFR`, `SHUTDOWN`…)
+    #[serde(default)]
+    pub status: Option<String>,
+    /// The hours of a navaid (`OPER_HOURS`)
+    #[serde(default)]
+    pub hours: Option<String>,
 }
 
 /// A segment of an ATS route (airway).
@@ -118,14 +125,31 @@ pub struct NasrAirspace {
     pub designator: String,
     /// Name of the airspace
     pub name: Option<String>,
-    /// Type (e.g., "Class A", "Class C", "TRSA")
+    /// Type of special use airspace (`R`, `W`, `A`, `P`, `MOA`, `NSA`)
     pub type_: Option<String>,
-    /// Minimum altitude in feet (mean sea level)
+    /// Lower limit in flight levels (hundreds of feet; 0 for the ground)
     pub lower: Option<f64>,
-    /// Maximum altitude in feet (mean sea level)
+    /// Upper limit in flight levels (hundreds of feet; None if unlimited)
     pub upper: Option<f64>,
     /// Boundary polygon as (longitude, latitude) pairs
     pub coordinates: Vec<(f64, f64)>, // (lon, lat)
+}
+
+impl NasrAirspace {
+    /// The record of the airspace (none for a polygon of less than 3
+    /// points).
+    pub fn record(&self) -> Option<crate::data::records::AirspaceRecord> {
+        (self.coordinates.len() >= 3).then(|| crate::data::records::AirspaceRecord {
+            designator: self.designator.clone(),
+            name: self.name.clone(),
+            type_: self.type_.clone(),
+            lower: self.lower,
+            upper: self.upper,
+            coordinates: self.coordinates.clone(),
+            source: "faa_nasr".to_string(),
+            ..Default::default()
+        })
+    }
 }
 
 /// A leg (segment) of a SID or STAR procedure.
@@ -149,6 +173,12 @@ pub struct NasrProcedureLeg {
     pub point: String,
     /// Next waypoint (for multi-point procedures)
     pub next_point: Option<String>,
+    /// The code of the transition (`ACONY3.SAPPO`), for a transition
+    #[serde(default)]
+    pub transition: Option<String>,
+    /// The airports and runways served (`BOS/09, BOS/27`, by FAA code)
+    #[serde(default)]
+    pub airports: Option<String>,
 }
 
 /// Complete Field15 navigation data for a single AIRAC cycle.
@@ -238,41 +268,110 @@ pub fn nasr_zip_url_from_airac_code(airac_code: &str) -> Result<String, ThrustEr
     ))
 }
 
-pub fn download_nasr_zip_for_airac<P: AsRef<Path>>(airac_code: &str, output_dir: P) -> Result<PathBuf, ThrustError> {
-    #[cfg(target_arch = "wasm32")]
+/// The official name of the NASR subscription file of an effective date:
+/// `28DaySubscription_Effective_<YYYY-MM-DD>.zip`.
+pub fn nasr_file_name(effective_date: chrono::NaiveDate) -> String {
+    format!("28DaySubscription_Effective_{}.zip", effective_date.format("%Y-%m-%d"))
+}
+
+/// The effective date in the name of a NASR subscription file
+/// (`28DaySubscription_Effective_2026-11-26.zip`), if any.
+pub fn nasr_effective_date(file_name: &str) -> Option<chrono::NaiveDate> {
+    let stem = file_name
+        .strip_suffix(".zip")
+        .or_else(|| file_name.strip_suffix(".ZIP"))?;
+    let date = stem.rsplit('_').next()?;
+    chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
+}
+
+/// Downloads the NASR subscription file of an AIRAC cycle into a folder
+/// (created if needed), under its official name
+/// ([`nasr_file_name`]); a file already there is kept. Requires the
+/// feature `net`.
+pub fn download_nasr<P: AsRef<Path>>(folder: P, airac_code: &str) -> Result<PathBuf, ThrustError> {
+    #[cfg(any(target_arch = "wasm32", not(feature = "net")))]
     {
-        let _ = (airac_code, output_dir);
-        return Err("download_nasr_zip_for_airac is not available on wasm; fetch in JS and pass bytes".into());
+        let _ = (airac_code, folder);
+        Err("NASR download is disabled; enable feature 'net' (not on wasm: fetch in JS and pass bytes)".into())
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "net"))]
     {
-        #[cfg(not(feature = "net"))]
-        {
-            let _ = (airac_code, output_dir);
-            Err("NASR download is disabled; enable feature 'net'".into())
+        let cycle = cycle_from_airac_code(airac_code)?;
+        let folder = folder.as_ref();
+        fs::create_dir_all(folder)?;
+        let output_path = folder.join(nasr_file_name(cycle.effective_date));
+        if output_path.exists() {
+            return Ok(output_path);
         }
+        let url = nasr_zip_url_from_airac_code(airac_code)?;
+        let bytes = reqwest::blocking::get(url)?.error_for_status()?.bytes()?;
+        // written whole, then renamed: no partial file under the final name
+        let partial = output_path.with_extension("zip.part");
+        let mut file = File::create(&partial)?;
+        file.write_all(&bytes)?;
+        drop(file);
+        fs::rename(&partial, &output_path)?;
+        Ok(output_path)
+    }
+}
 
-        #[cfg(feature = "net")]
-        {
-            let cycle = cycle_from_airac_code(airac_code)?;
-            fs::create_dir_all(&output_dir)?;
+/// The NASR subscription files of a folder
+/// (`28DaySubscription_Effective_<YYYY-MM-DD>.zip`), by effective date.
+#[derive(Debug, Clone, Default)]
+pub struct NasrFiles {
+    files: Vec<(chrono::NaiveDate, PathBuf)>,
+}
 
-            let filename = format!("NASR_{}_{}.zip", airac_code, cycle.effective_date.format("%Y-%m-%d"));
-            let output_path = output_dir.as_ref().join(filename);
+impl NasrFiles {
+    /// Lists the NASR subscription files of a folder (an error if the
+    /// folder does not exist).
+    pub fn open<P: AsRef<Path>>(folder: P) -> Result<Self, ThrustError> {
+        let folder = folder.as_ref();
+        let entries =
+            std::fs::read_dir(folder).map_err(|e| ThrustError::FileNotFound(format!("{}: {e}", folder.display())))?;
+        let mut files: Vec<(chrono::NaiveDate, PathBuf)> = entries
+            .flatten()
+            .filter(|e| e.path().is_file())
+            .filter_map(|e| Some((nasr_effective_date(&e.file_name().to_string_lossy())?, e.path())))
+            .collect();
+        files.sort();
+        Ok(NasrFiles { files })
+    }
 
-            if output_path.exists() {
-                return Ok(output_path);
-            }
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
 
-            let url = nasr_zip_url_from_airac_code(airac_code)?;
-            let bytes = reqwest::blocking::get(url)?.error_for_status()?.bytes()?;
+    /// The files, by effective date.
+    pub fn list(&self) -> Vec<(chrono::NaiveDate, PathBuf)> {
+        self.files.clone()
+    }
 
-            let mut file = File::create(&output_path)?;
-            file.write_all(&bytes)?;
+    /// The file in effect at a time (see [`crate::data::airac::select`]):
+    /// the latest one effective before it, or before them all the earliest
+    /// one (`in_effect` false). `None` if there is no file.
+    pub fn select(
+        &self,
+        when: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Option<crate::data::airac::Selected<'_, (chrono::NaiveDate, PathBuf)>> {
+        crate::data::airac::select(&self.files, when, |(date, _)| {
+            Some(crate::data::airac::day_start(*date))
+        })
+    }
 
-            Ok(output_path)
-        }
+    /// The file in effect at a time (see [`Self::select`]).
+    pub fn at(&self, when: chrono::DateTime<chrono::Utc>) -> Result<PathBuf, ThrustError> {
+        self.select(Some(when))
+            .map(|s| s.entry.1.clone())
+            .ok_or_else(|| ThrustError::FileNotFound("no NASR subscription file".to_string()))
+    }
+
+    /// The latest file.
+    pub fn latest(&self) -> Result<PathBuf, ThrustError> {
+        self.select(None)
+            .map(|s| s.entry.1.clone())
+            .ok_or_else(|| ThrustError::FileNotFound("no NASR subscription file".to_string()))
     }
 }
 
@@ -314,18 +413,20 @@ pub fn parse_nasr_zip_file<P: AsRef<Path>>(path: P) -> Result<Vec<NasrFileSummar
     Ok(summaries)
 }
 
-pub fn load_nasr_cycle_summary<P: AsRef<Path>>(
-    airac_code: &str,
-    output_dir: P,
-) -> Result<NasrCycleSummary, ThrustError> {
-    let cycle = cycle_from_airac_code(airac_code)?;
-    let zip_path = download_nasr_zip_for_airac(airac_code, output_dir)?;
-    let files = parse_nasr_zip_file(&zip_path)?;
-
+/// A summary of a NASR subscription file: its cycle (from its name) and
+/// the files it holds.
+pub fn load_nasr_cycle_summary<P: AsRef<Path>>(path: P) -> Result<NasrCycleSummary, ThrustError> {
+    let path = path.as_ref();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let effective = nasr_effective_date(&name);
+    let files = parse_nasr_zip_file(path)?;
     Ok(NasrCycleSummary {
-        airac_code: cycle.code,
-        effective_date: cycle.effective_date.to_string(),
-        zip_path: zip_path.display().to_string(),
+        airac_code: effective.map(airac_code_from_date).unwrap_or_default(),
+        effective_date: effective.map(|d| d.to_string()).unwrap_or_default(),
+        zip_path: path.display().to_string(),
         files,
     })
 }
@@ -371,59 +472,17 @@ pub fn parse_airspaces_from_nasr_bytes(bytes: &[u8]) -> Result<Vec<NasrAirspace>
     Ok(all)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct NasrAirportRecord {
-    pub code: String,
-    pub iata: Option<String>,
-    pub icao: Option<String>,
-    pub name: Option<String>,
-    pub latitude: f64,
-    pub longitude: f64,
-    pub region: Option<String>,
-    pub source: String,
-}
+pub type NasrAirportRecord = crate::data::records::AirportRecord;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct NasrNavpointRecord {
-    pub code: String,
-    pub identifier: String,
-    pub kind: String,
-    pub name: Option<String>,
-    pub latitude: f64,
-    pub longitude: f64,
-    pub description: Option<String>,
-    pub frequency: Option<f64>,
-    pub point_type: Option<String>,
-    pub region: Option<String>,
-    pub source: String,
-}
+/// A navigation point of the NASR.
+pub type NasrNavpointRecord = crate::data::navaid::NavpointRecord;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct NasrAirwayPointRecord {
-    pub code: String,
-    pub raw_code: String,
-    pub kind: String,
-    pub latitude: f64,
-    pub longitude: f64,
-}
+pub type NasrAirwayPointRecord = crate::data::records::AirwayPointRecord;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct NasrAirwayRecord {
-    pub name: String,
-    pub source: String,
-    pub route_class: Option<String>,
-    pub points: Vec<NasrAirwayPointRecord>,
-}
+pub type NasrAirwayRecord = crate::data::records::AirwayRecord;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct NasrProcedureRecord {
-    pub name: String,
-    pub source: String,
-    pub procedure_kind: String,
-    pub route_class: Option<String>,
-    pub airport: Option<String>,
-    pub points: Vec<NasrAirwayPointRecord>,
-}
+/// A procedure of the NASR (see [`nasr_procedures`]).
+pub type NasrProcedureRecord = crate::data::procedures::ProcedureRecord;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct NasrResolverData {
@@ -434,73 +493,57 @@ pub struct NasrResolverData {
     pub airspaces: Vec<NasrAirspace>,
 }
 
-pub fn parse_resolver_data_from_nasr_bytes(bytes: &[u8]) -> Result<NasrResolverData, ThrustError> {
-    let data = parse_field15_data_from_nasr_bytes(bytes)?;
-    let nasr_airspaces = parse_airspaces_from_nasr_bytes(bytes)?;
-
-    let NasrField15Data {
-        points,
-        airways: airway_segments,
-        sid_designators,
-        star_designators,
-        sid_legs,
-        star_legs,
-    } = data;
-
-    let airports: Vec<NasrAirportRecord> = points
-        .iter()
-        .filter(|p| p.kind == "AIRPORT")
-        .map(|p| {
-            let code = p.identifier.to_uppercase();
-            let iata = if code.len() == 3 { Some(code.clone()) } else { None };
-            let icao = if code.len() == 4 { Some(code.clone()) } else { None };
-
-            NasrAirportRecord {
-                code,
-                iata,
-                icao,
-                name: p.name.clone(),
-                latitude: p.latitude,
-                longitude: p.longitude,
-                region: p.region.clone(),
-                source: "faa_nasr".to_string(),
-            }
-        })
-        .collect();
-
+/// The fixes and navaids of the NASR (with the type, frequency, channel,
+/// status and hours of the navaids), sorted by code, once each (code, type
+/// and position).
+pub fn nasr_navpoints(points: &[NasrPoint]) -> Vec<NasrNavpointRecord> {
     let fixes: Vec<NasrNavpointRecord> = points
         .iter()
         .filter(|p| p.kind == "FIX")
-        .map(|p| NasrNavpointRecord {
-            code: normalize_point_code(&p.identifier),
-            identifier: p.identifier.to_uppercase(),
-            kind: "fix".to_string(),
-            name: p.name.clone(),
-            latitude: p.latitude,
-            longitude: p.longitude,
-            description: p.description.clone(),
-            frequency: p.frequency,
-            point_type: p.point_type.clone(),
-            region: p.region.clone(),
-            source: "faa_nasr".to_string(),
+        .map(|p| {
+            NasrNavpointRecord {
+                code: normalize_point_code(&p.identifier),
+                identifier: p.identifier.to_uppercase(),
+                kind: "fix".to_string(),
+                name: p.name.clone(),
+                latitude: p.latitude,
+                longitude: p.longitude,
+                description: p.description.clone(),
+                frequency: p.frequency,
+                point_type: p.point_type.clone(),
+                region: p.region.clone(),
+                channel: p.channel.clone(),
+                status: p.status.clone(),
+                hours: p.hours.clone(),
+                source: "faa_nasr".to_string(),
+                ..Default::default()
+            }
+            .normalized()
         })
         .collect();
 
     let mut navaids: Vec<NasrNavpointRecord> = points
         .iter()
         .filter(|p| p.kind == "NAVAID")
-        .map(|p| NasrNavpointRecord {
-            code: normalize_point_code(&p.identifier),
-            identifier: p.identifier.to_uppercase(),
-            kind: "navaid".to_string(),
-            name: p.name.clone(),
-            latitude: p.latitude,
-            longitude: p.longitude,
-            description: p.description.clone(),
-            frequency: p.frequency,
-            point_type: p.point_type.clone(),
-            region: p.region.clone(),
-            source: "faa_nasr".to_string(),
+        .map(|p| {
+            NasrNavpointRecord {
+                code: normalize_point_code(&p.identifier),
+                identifier: p.identifier.to_uppercase(),
+                kind: "navaid".to_string(),
+                name: p.name.clone(),
+                latitude: p.latitude,
+                longitude: p.longitude,
+                description: p.description.clone(),
+                frequency: p.frequency,
+                point_type: p.point_type.clone(),
+                region: p.region.clone(),
+                channel: p.channel.clone(),
+                status: p.status.clone(),
+                hours: p.hours.clone(),
+                source: "faa_nasr".to_string(),
+                ..Default::default()
+            }
+            .normalized()
         })
         .collect();
 
@@ -510,8 +553,15 @@ pub fn parse_resolver_data_from_nasr_bytes(bytes: &[u8]) -> Result<NasrResolverD
         a.code == b.code && a.point_type == b.point_type && a.latitude == b.latitude && a.longitude == b.longitude
     });
 
+    navaids
+}
+
+/// The points of the NASR by identifier (`BAF:VOR/DME`) and by code
+/// (`BAF`): the first point of a code wins (the fixes, then the navaids,
+/// then the airports).
+pub fn nasr_point_index(points: &[NasrPoint]) -> HashMap<String, NasrAirwayPointRecord> {
     let mut point_index: HashMap<String, NasrAirwayPointRecord> = HashMap::new();
-    for p in &points {
+    for p in points {
         let normalized = normalize_point_code(&p.identifier);
         let record = NasrAirwayPointRecord {
             code: normalized.clone(),
@@ -524,6 +574,16 @@ pub fn parse_resolver_data_from_nasr_bytes(bytes: &[u8]) -> Result<NasrResolverD
         point_index.entry(normalized).or_insert(record);
     }
 
+    point_index
+}
+
+/// The airways of the NASR: the segments of each airway put end to end,
+/// with the points of `point_index` (a point not found is of kind `point`,
+/// at (0, 0)).
+pub fn nasr_airways(
+    point_index: &HashMap<String, NasrAirwayPointRecord>,
+    airway_segments: Vec<NasrAirwaySegment>,
+) -> Vec<NasrAirwayRecord> {
     let mut grouped: HashMap<String, Vec<NasrAirwayPointRecord>> = HashMap::new();
     for seg in airway_segments {
         let route_name = if seg.airway_id.trim().is_empty() {
@@ -558,7 +618,7 @@ pub fn parse_resolver_data_from_nasr_bytes(bytes: &[u8]) -> Result<NasrResolverD
         }
     }
 
-    let airways: Vec<NasrAirwayRecord> = grouped
+    grouped
         .into_iter()
         .map(|(name, points)| NasrAirwayRecord {
             name,
@@ -566,9 +626,48 @@ pub fn parse_resolver_data_from_nasr_bytes(bytes: &[u8]) -> Result<NasrResolverD
             route_class: None,
             points,
         })
+        .collect()
+}
+
+pub fn parse_resolver_data_from_nasr_bytes(bytes: &[u8]) -> Result<NasrResolverData, ThrustError> {
+    let data = parse_field15_data_from_nasr_bytes(bytes)?;
+    let nasr_airspaces = parse_airspaces_from_nasr_bytes(bytes)?;
+
+    let NasrField15Data {
+        points,
+        airways: airway_segments,
+        sid_legs,
+        star_legs,
+        ..
+    } = data;
+
+    let airports: Vec<NasrAirportRecord> = points
+        .iter()
+        .filter(|p| p.kind == "AIRPORT")
+        .map(|p| {
+            let code = p.identifier.to_uppercase();
+            let iata = if code.len() == 3 { Some(code.clone()) } else { None };
+            let icao = if code.len() == 4 { Some(code.clone()) } else { None };
+
+            NasrAirportRecord {
+                code,
+                iata,
+                icao,
+                name: p.name.clone(),
+                latitude: p.latitude,
+                longitude: p.longitude,
+                region: p.region.clone(),
+                source: "faa_nasr".to_string(),
+            }
+        })
         .collect();
 
-    let procedures = build_procedure_records(&point_index, sid_designators, star_designators, sid_legs, star_legs);
+    let navaids = nasr_navpoints(&points);
+
+    let point_index = nasr_point_index(&points);
+    let airways = nasr_airways(&point_index, airway_segments);
+
+    let procedures = nasr_procedure_records(&points, &point_index, &sid_legs, &star_legs);
 
     Ok(NasrResolverData {
         airports,
@@ -579,101 +678,241 @@ pub fn parse_resolver_data_from_nasr_bytes(bytes: &[u8]) -> Result<NasrResolverD
     })
 }
 
-fn build_procedure_records(
+/// The SIDs and STARs of a NASR subscription file (see [`nasr_procedures`]),
+/// with the ICAO codes of their airports and the positions of their points.
+pub fn parse_procedures_from_nasr_zip<P: AsRef<Path>>(path: P) -> Result<Vec<NasrProcedureRecord>, ThrustError> {
+    let data = parse_field15_data_from_nasr_zip(path)?;
+    let index = nasr_point_index(&data.points);
+    Ok(nasr_procedure_records(
+        &data.points,
+        &index,
+        &data.sid_legs,
+        &data.star_legs,
+    ))
+}
+
+fn nasr_procedure_records(
+    points: &[NasrPoint],
     point_index: &HashMap<String, NasrAirwayPointRecord>,
-    sid_designators: Vec<String>,
-    star_designators: Vec<String>,
-    sid_legs: Vec<NasrProcedureLeg>,
-    star_legs: Vec<NasrProcedureLeg>,
+    sid_legs: &[NasrProcedureLeg],
+    star_legs: &[NasrProcedureLeg],
 ) -> Vec<NasrProcedureRecord> {
-    fn route_class_for(kind: &str) -> Option<String> {
-        match kind {
-            "SID" => Some("DP".to_string()),
-            "STAR" => Some("AP".to_string()),
-            _ => None,
-        }
+    let icao = nasr_airport_icao(points);
+    // the points of each code: several points have the same one (`GWYNN`
+    // near San Diego and in Pennsylvania)
+    let mut namesakes: HashMap<String, Vec<&NasrPoint>> = HashMap::new();
+    for p in points {
+        namesakes
+            .entry(normalize_point_code(&p.identifier))
+            .or_default()
+            .push(p);
     }
-
-    fn build_one(
-        name: &str,
-        kind: &str,
-        legs: &[NasrProcedureLeg],
-        point_index: &HashMap<String, NasrAirwayPointRecord>,
-    ) -> NasrProcedureRecord {
-        let mut sorted_legs = legs.to_vec();
-        sorted_legs.sort_by_key(|leg| (leg.body_seq.unwrap_or(i32::MAX), leg.point_seq.unwrap_or(i32::MAX)));
-
-        let mut ids: Vec<String> = Vec::new();
-        for leg in &sorted_legs {
-            let point = leg.point.trim().to_uppercase();
-            if !point.is_empty() && ids.last() != Some(&point) {
-                ids.push(point);
+    nasr_procedures(sid_legs, star_legs)
+        .into_iter()
+        .map(|(mut record, airport, idents)| {
+            // the position of the airport, to choose among namesakes
+            let mut last = airport
+                .as_ref()
+                .and_then(|a| icao.get(a))
+                .map(|(_, j)| (points[*j].latitude, points[*j].longitude));
+            // the FAA code of the airports without ICAO code (`57C`)
+            record.airport = airport.map(|a| icao.get(&a).map(|(code, _)| code.clone()).unwrap_or(a));
+            for (leg, ident) in record.legs.iter_mut().zip(&idents) {
+                let mut found = point_index
+                    .get(ident)
+                    .or_else(|| point_index.get(&normalize_point_code(ident)))
+                    .cloned();
+                // a point more than 2° away from the previous point (or
+                // from the airport): the closest namesake, not an airport
+                // (the first point of a code is a fix, then a navaid)
+                if let (Some(point), Some((lat, lon))) = (found.as_mut(), last) {
+                    let distance = |a: f64, b: f64| (a - lat).powi(2) + ((b - lon) * lat.to_radians().cos()).powi(2);
+                    let candidates = namesakes
+                        .get(&point.code)
+                        .filter(|_| distance(point.latitude, point.longitude) > 4.);
+                    if let Some(closest) = candidates.and_then(|c| {
+                        c.iter().filter(|p| p.kind != "AIRPORT").min_by(|p, q| {
+                            distance(p.latitude, p.longitude).total_cmp(&distance(q.latitude, q.longitude))
+                        })
+                    }) {
+                        if distance(closest.latitude, closest.longitude) < distance(point.latitude, point.longitude) {
+                            point.kind = point_kind(&closest.kind);
+                            point.latitude = closest.latitude;
+                            point.longitude = closest.longitude;
+                        }
+                    }
+                }
+                if let Some(point) = found {
+                    last = Some((point.latitude, point.longitude));
+                    leg.fix = Some(point.code.clone());
+                    leg.fix_kind = Some(point.kind.clone());
+                    leg.latitude = Some(point.latitude);
+                    leg.longitude = Some(point.longitude);
+                }
             }
-            if let Some(next) = &leg.next_point {
-                let next_id = next.trim().to_uppercase();
-                if !next_id.is_empty() && ids.last() != Some(&next_id) {
-                    ids.push(next_id);
+            record
+        })
+        .collect()
+}
+
+/// The ICAO codes of the airports of the NASR, by FAA code (`BOS` is
+/// `KBOS`), with the index of the airport in the points: the airports of
+/// the same position, one of them with a code of four letters.
+pub fn nasr_airport_icao(points: &[NasrPoint]) -> HashMap<String, (String, usize)> {
+    points
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.kind == "AIRPORT")
+        .fold(
+            HashMap::new(),
+            |mut acc: HashMap<(u64, u64), Vec<(usize, String)>>, (i, p)| {
+                acc.entry((p.latitude.to_bits(), p.longitude.to_bits()))
+                    .or_default()
+                    .push((i, p.identifier.trim().to_uppercase()));
+                acc
+            },
+        )
+        .into_values()
+        .flat_map(|group| {
+            let four = group.iter().find(|(_, id)| id.len() == 4).cloned();
+            group
+                .into_iter()
+                .filter_map(move |(_, id)| four.as_ref().map(|(j, four)| (id, (four.clone(), *j))))
+        })
+        .collect()
+}
+
+/// The SIDs and STARs of the NASR (`DP_RTE.csv`, `STAR_RTE.csv`): one record
+/// per part and airport, with the FAA code of the airport and the
+/// identifier of the point of each leg (the names and positions are left
+/// to the caller). A part is a body of the procedure, for the runways it
+/// serves (`ARPT_RWY_ASSOC`: `BOS/09`), or a transition (`ACONY3.SAPPO`,
+/// for the airports of the bodies); its points in the order of flight
+/// (`NEXT_POINT`). The designator is `LBSTA8` for the code `LBSTA8.LBSTA`
+/// of a SID, `ROBUC3` for the code `ROBUC.ROBUC3` of a STAR.
+pub fn nasr_procedures(
+    sid_legs: &[NasrProcedureLeg],
+    star_legs: &[NasrProcedureLeg],
+) -> Vec<(NasrProcedureRecord, Option<String>, Vec<String>)> {
+    use crate::data::procedures::{normalize_runway, ProcedureLeg, SID, STAR};
+    type Key = (String, String, String, String, String, String);
+    let mut groups: std::collections::BTreeMap<Key, Vec<&NasrProcedureLeg>> = Default::default();
+    for leg in sid_legs.iter().chain(star_legs) {
+        let field = |v: &Option<String>| v.as_deref().unwrap_or("").trim().to_uppercase();
+        let key = (
+            leg.procedure_kind.trim().to_uppercase(),
+            leg.procedure_id.trim().to_uppercase(),
+            leg.route_portion_type.trim().to_uppercase(),
+            field(&leg.route_name),
+            leg.body_seq.unwrap_or(0).to_string(),
+            field(&leg.transition),
+        );
+        groups.entry(key).or_default().push(leg);
+    }
+    let parse_airports = |text: &str| -> Vec<(String, Option<String>)> {
+        text.split(',')
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(|a| {
+                let mut parts = a.split('/');
+                let airport = parts.next().unwrap_or("").trim().to_uppercase();
+                (airport, parts.next().map(normalize_runway).filter(|r| !r.is_empty()))
+            })
+            .collect()
+    };
+    // the airports of the bodies of each procedure, for its transitions
+    let mut served: HashMap<(String, String), Vec<String>> = HashMap::new();
+    for ((kind, code, portion, ..), legs) in &groups {
+        if portion == "TRANSITION" {
+            continue;
+        }
+        let list = served.entry((kind.clone(), code.clone())).or_default();
+        for leg in legs {
+            for (airport, _) in parse_airports(leg.airports.as_deref().unwrap_or("")) {
+                if !list.contains(&airport) {
+                    list.push(airport);
                 }
             }
         }
-
-        let points = ids
-            .into_iter()
-            .filter_map(|id| {
-                point_index.get(&id).cloned().or_else(|| {
-                    let normalized = normalize_point_code(&id);
-                    point_index.get(&normalized).cloned()
-                })
-            })
-            .collect::<Vec<_>>();
-
-        NasrProcedureRecord {
-            name: name.to_uppercase(),
-            source: "faa_nasr".to_string(),
-            procedure_kind: kind.to_string(),
-            route_class: route_class_for(kind),
-            airport: None,
-            points,
-        }
     }
-
-    let mut legs_by_id_kind: HashMap<(String, String), Vec<NasrProcedureLeg>> = HashMap::new();
-    for leg in sid_legs.into_iter().chain(star_legs) {
-        let id = leg.procedure_id.trim().to_uppercase();
-        let kind = leg.procedure_kind.trim().to_uppercase();
-        if id.is_empty() || kind.is_empty() {
+    let mut out = vec![];
+    for ((kind, code, portion, route_name, _, transition), mut legs) in groups {
+        let sid = kind == SID;
+        legs.sort_by_key(|leg| leg.point_seq.unwrap_or(0));
+        // the points in the order of flight
+        let reversed = legs.len() > 1
+            && legs[1].next_point.as_deref().map(str::trim) == Some(legs[0].point.trim())
+            && legs[0].next_point.as_deref().map(str::trim) != Some(legs[1].point.trim());
+        if reversed {
+            legs.reverse();
+        }
+        let idents: Vec<String> = legs.iter().map(|l| l.point.trim().to_uppercase()).collect();
+        let parts: Vec<&str> = code.split('.').collect();
+        let designator = if sid {
+            parts[0]
+        } else {
+            parts.get(1).unwrap_or(&parts[0])
+        }
+        .to_string();
+        let transition_name = (portion == "TRANSITION").then(|| {
+            let name = transition
+                .split('.')
+                .find(|p| !p.is_empty() && *p != designator)
+                .map(String::from);
+            name.unwrap_or_else(|| route_name.split_whitespace().next().unwrap_or(&route_name).to_string())
+        });
+        let mut airports: Vec<(String, Vec<String>)> = vec![];
+        if transition_name.is_some() {
+            for airport in served.get(&(kind.clone(), code.clone())).cloned().unwrap_or_default() {
+                airports.push((airport, vec![]));
+            }
+        } else {
+            for leg in &legs {
+                for (airport, runway) in parse_airports(leg.airports.as_deref().unwrap_or("")) {
+                    let i = match airports.iter().position(|(a, _)| *a == airport) {
+                        Some(i) => i,
+                        None => {
+                            airports.push((airport, vec![]));
+                            airports.len() - 1
+                        }
+                    };
+                    if let Some(runway) = runway {
+                        if !airports[i].1.contains(&runway) {
+                            airports[i].1.push(runway);
+                        }
+                    }
+                }
+            }
+        }
+        let record = NasrProcedureRecord {
+            kind: if sid { SID } else { STAR }.to_string(),
+            designator,
+            database_designator: None,
+            airport: None,
+            runways: vec![],
+            transition: transition_name,
+            source: "faa_nasr".to_string(),
+            legs: idents
+                .iter()
+                .enumerate()
+                .map(|(i, ident)| ProcedureLeg {
+                    sequence: i as u32 + 1,
+                    fix: Some(ident.clone()),
+                    ..Default::default()
+                })
+                .collect(),
+        };
+        if airports.is_empty() {
+            out.push((record, None, idents));
             continue;
         }
-        legs_by_id_kind.entry((id, kind)).or_default().push(leg);
+        for (airport, runways) in airports {
+            let mut record = record.clone();
+            record.runways = runways;
+            out.push((record, Some(airport), idents.clone()));
+        }
     }
-
-    let mut all_names: Vec<(String, String)> = sid_designators
-        .into_iter()
-        .map(|name| (name.trim().to_uppercase(), "SID".to_string()))
-        .chain(
-            star_designators
-                .into_iter()
-                .map(|name| (name.trim().to_uppercase(), "STAR".to_string())),
-        )
-        .collect();
-
-    for (id, kind) in legs_by_id_kind.keys() {
-        all_names.push((id.clone(), kind.clone()));
-    }
-
-    all_names.sort();
-    all_names.dedup();
-
-    all_names
-        .into_iter()
-        .map(|(name, kind)| {
-            let legs = legs_by_id_kind
-                .get(&(name.clone(), kind.clone()))
-                .map(|v| v.as_slice())
-                .unwrap_or(&[]);
-            build_one(&name, &kind, legs, point_index)
-        })
-        .collect()
+    out
 }
 
 fn normalize_point_code(value: &str) -> String {
@@ -742,95 +981,231 @@ fn open_csv_bundle<P: AsRef<Path>>(path: P) -> Result<ZipArchive<Cursor<Vec<u8>>
     Err("CSV bundle not found in NASR zip".into())
 }
 
+/// A vertical limit of a special use airspace in flight levels (hundreds of
+/// feet): `GND` (or `SFC`) is 0, a value in feet or metres is converted
+/// (heights above the surface as altitudes), `UNL` (or a limit not read) is
+/// `None`.
+pub fn saa_flight_level(value: &str, uom: Option<&str>) -> Option<f64> {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("GND") || value.eq_ignore_ascii_case("SFC") {
+        return Some(0.0);
+    }
+    let number = value.parse::<f64>().ok()?;
+    match uom.map(|u| u.trim().to_uppercase()).as_deref() {
+        Some("FL") => Some(number),
+        Some("FT") => Some(number / 100.0),
+        Some("M") => Some(number / 0.3048 / 100.0),
+        _ => None,
+    }
+}
+
+/// The type of a special use airspace, as the prefix of its designator
+/// (and as in the open data of the FAA): `R`, `W`, `A`, `P`, `MOA`, `NSA`.
+fn sua_type(code: &str) -> String {
+    match code {
+        "RA" => "R",
+        "WA" => "W",
+        "AA" => "A",
+        "PA" => "P",
+        other => other,
+    }
+    .to_string()
+}
+
+/// The points of an arc of the SAA files: around a center (longitude,
+/// latitude), a radius in metres, from the start angle to the end angle,
+/// angles counterclockwise from the east (as in GML, not bearings).
+fn saa_arc(center: (f64, f64), radius: f64, start: f64, end: f64) -> Vec<(f64, f64)> {
+    use crate::data::core::aixm51::geometry::destination;
+    let steps = ((end - start).abs() / 5.0).ceil().max(1.0) as usize;
+    (0..=steps)
+        .map(|i| {
+            let angle = start + (end - start) * i as f64 / steps as f64;
+            let (lat, lon) = destination(center.1, center.0, 90.0 - angle, radius);
+            (lon, lat)
+        })
+        .collect()
+}
+
+fn saa_metres(value: f64, uom: Option<&str>) -> f64 {
+    match uom.map(|u| u.to_uppercase()).as_deref() {
+        Some("NM") | Some("[NMI_I]") => value * 1852.0,
+        Some("KM") => value * 1000.0,
+        Some("FT") => value * 0.3048,
+        Some("MI") => value * 1609.344,
+        _ => value,
+    }
+}
+
+/// The special use airspaces of a file of the SAA subscription (AIXM 5.0):
+/// one record per volume, with its limits in flight levels (see
+/// [`saa_flight_level`]) and its boundary as (longitude, latitude), arcs
+/// and circles drawn. The volumes subtracted from an airspace (`SUBTR`)
+/// are left aside: its other volumes cover a bit more than the airspace.
 fn parse_saa_xml_airspaces(xml: &[u8]) -> Vec<NasrAirspace> {
-    fn tag_is(tag: &str, suffix: &str) -> bool {
-        tag.ends_with(suffix)
+    fn local(name: &str) -> String {
+        name.rsplit(':').next().unwrap_or_default().to_string()
+    }
+    fn attribute(e: &quick_xml::events::BytesStart, key: &str) -> Option<String> {
+        e.attributes()
+            .flatten()
+            .find(|a| local(a.key.as_ref()) == key)
+            .map(|a| a.value.to_string())
+    }
+    fn positions(text: &str) -> Vec<(f64, f64)> {
+        let numbers: Vec<f64> = text.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+        numbers.as_chunks::<2>().0.iter().map(|[a, b]| (*a, *b)).collect()
     }
 
-    fn read_text(reader: &mut Reader<Cursor<&[u8]>>, end: String) -> Option<String> {
-        let mut out = String::new();
-        let mut buf = Vec::new();
-        loop {
-            match reader.read_event_into(&mut buf) {
-                Ok(Event::Text(t)) => {
-                    out.push_str(t.as_ref());
-                }
-                Ok(Event::CData(t)) => {
-                    out.push_str(t.as_ref());
-                }
-                Ok(Event::End(e)) if e.name().as_ref() == end.as_str() => break,
-                Ok(Event::Eof) | Err(_) => break,
-                _ => {}
-            }
-            buf.clear();
-        }
-        let txt = out.trim().to_string();
-        if txt.is_empty() {
-            None
-        } else {
-            Some(txt)
-        }
+    #[derive(Default)]
+    struct Volume {
+        lower: Option<f64>,
+        upper: Option<f64>,
+        ring: Vec<(f64, f64)>,
+        subtracted: bool,
+    }
+    #[derive(Default)]
+    struct Arc {
+        center: Option<(f64, f64)>,
+        radius: f64,
+        start: f64,
+        end: f64,
+        circle: bool,
     }
 
     let mut reader = Reader::from_reader(Cursor::new(xml));
     reader.config_mut().trim_text(true);
-
     let mut buf = Vec::new();
-    let mut in_airspace = false;
-    let mut designator: Option<String> = None;
-    let mut name: Option<String> = None;
-    let mut type_: Option<String> = None;
-    let mut lower: Option<f64> = None;
-    let mut upper: Option<f64> = None;
-    let mut coords: Vec<(f64, f64)> = Vec::new();
     let mut out = Vec::new();
+
+    // the element being read, its attributes of interest
+    let mut stack: Vec<String> = Vec::new();
+    let mut uom: Option<String> = None;
+    let mut in_airspace = false;
+    let (mut designator, mut name, mut type_): (Option<String>, Option<String>, Option<String>) = (None, None, None);
+    let mut operation = String::new();
+    let mut volumes: Vec<Volume> = Vec::new();
+    let mut volume: Option<Volume> = None;
+    let mut arc: Option<Arc> = None;
+    // a limit as read: its value and unit
+    type Read = Option<(String, Option<String>)>;
+    let (mut lower, mut upper): (Read, Read) = (None, None);
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                let tag = e.name().as_ref().to_string();
-                if tag_is(tag.as_str(), "Airspace") {
-                    in_airspace = true;
-                    designator = None;
-                    name = None;
-                    type_ = None;
-                    lower = None;
-                    upper = None;
-                    coords.clear();
-                } else if in_airspace && tag_is(tag.as_str(), "designator") {
-                    designator = read_text(&mut reader, tag);
-                } else if in_airspace && tag_is(tag.as_str(), "name") {
-                    name = read_text(&mut reader, tag);
-                } else if in_airspace && tag_is(tag.as_str(), "type") {
-                    type_ = read_text(&mut reader, tag);
-                } else if in_airspace && tag_is(tag.as_str(), "lowerLimit") {
-                    lower = read_text(&mut reader, tag).and_then(|v| v.parse::<f64>().ok());
-                } else if in_airspace && tag_is(tag.as_str(), "upperLimit") {
-                    upper = read_text(&mut reader, tag).and_then(|v| v.parse::<f64>().ok());
-                } else if in_airspace && tag_is(tag.as_str(), "pos") {
-                    if let Some(text) = read_text(&mut reader, tag) {
-                        let mut it = text.split_whitespace().filter_map(|x| x.parse::<f64>().ok());
-                        if let (Some(lat), Some(lon)) = (it.next(), it.next()) {
-                            coords.push((lon, lat));
+                let tag = local(e.name().as_ref());
+                match tag.as_str() {
+                    "Airspace" => {
+                        in_airspace = true;
+                        (designator, name, type_) = (None, None, None);
+                        volumes.clear();
+                    }
+                    "AirspaceGeometryComponent" => operation.clear(),
+                    "AirspaceVolume" if in_airspace => {
+                        volume = Some(Volume {
+                            subtracted: operation.eq_ignore_ascii_case("SUBTR"),
+                            ..Default::default()
+                        });
+                        (lower, upper) = (None, None);
+                    }
+                    "ArcByCenterPoint" | "CircleByCenterPoint" => {
+                        arc = Some(Arc {
+                            circle: tag == "CircleByCenterPoint",
+                            end: 360.0,
+                            ..Default::default()
+                        })
+                    }
+                    _ => {}
+                }
+                uom = attribute(&e, "uom");
+                stack.push(tag);
+            }
+            Ok(Event::Text(t)) if in_airspace => {
+                let text: String = AsRef::<str>::as_ref(&t).to_string();
+                let parent = stack.get(stack.len().wrapping_sub(2)).map(String::as_str);
+                match stack.last().map(String::as_str) {
+                    Some("designator") if parent == Some("AirspaceTimeSlice") => designator = Some(text),
+                    Some("name") if parent == Some("AirspaceTimeSlice") => name = Some(text),
+                    Some("suaType") => type_ = Some(sua_type(text.trim())),
+                    Some("operation") => operation = text.trim().to_string(),
+                    Some("lowerLimit") if volume.is_some() => lower = Some((text, uom.clone())),
+                    Some("upperLimit") if volume.is_some() => upper = Some((text, uom.clone())),
+                    Some("radius") => {
+                        if let Some(a) = arc.as_mut() {
+                            a.radius = saa_metres(text.trim().parse().unwrap_or(0.0), uom.as_deref());
                         }
                     }
+                    Some("startAngle") => {
+                        if let Some(a) = arc.as_mut() {
+                            a.start = text.trim().parse().unwrap_or(0.0);
+                        }
+                    }
+                    Some("endAngle") => {
+                        if let Some(a) = arc.as_mut() {
+                            a.end = text.trim().parse().unwrap_or(360.0);
+                        }
+                    }
+                    Some("pos") | Some("posList") => {
+                        // only the exterior ring of the volume
+                        let exterior = stack.iter().any(|t| t == "exterior");
+                        if let (Some(v), true) = (volume.as_mut(), exterior) {
+                            match arc.as_mut() {
+                                Some(a) => a.center = positions(&text).first().copied(),
+                                None => v.ring.extend(positions(&text)),
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
-            Ok(Event::End(e)) if tag_is(e.name().as_ref(), "Airspace") && in_airspace => {
-                let key = designator.clone().or_else(|| name.clone());
-                if let Some(des) = key {
-                    if coords.len() >= 3 {
-                        out.push(NasrAirspace {
-                            designator: des,
-                            name: name.clone(),
-                            type_: type_.clone(),
-                            lower,
-                            upper,
-                            coordinates: coords.clone(),
-                        });
+            Ok(Event::End(e)) => {
+                let tag = local(e.name().as_ref());
+                stack.pop();
+                match tag.as_str() {
+                    "ArcByCenterPoint" | "CircleByCenterPoint" => {
+                        if let (Some(a), Some(v)) = (arc.take(), volume.as_mut()) {
+                            if let Some(center) = a.center {
+                                let (start, end) = if a.circle { (0.0, 360.0) } else { (a.start, a.end) };
+                                v.ring.extend(saa_arc(center, a.radius, start, end));
+                            }
+                        }
                     }
+                    "AirspaceVolume" => {
+                        if let Some(mut v) = volume.take() {
+                            let level = |l: &Option<(String, Option<String>)>| {
+                                l.as_ref()
+                                    .and_then(|(value, uom)| saa_flight_level(value, uom.as_deref()))
+                            };
+                            v.lower = level(&lower);
+                            v.upper = level(&upper);
+                            volumes.push(v);
+                        }
+                    }
+                    "Airspace" if in_airspace => {
+                        if let Some(des) = designator.clone().or_else(|| name.clone()) {
+                            for v in volumes.drain(..) {
+                                if v.subtracted || v.ring.len() < 3 {
+                                    continue;
+                                }
+                                let mut ring = v.ring;
+                                if ring.first() != ring.last() {
+                                    ring.push(ring[0]);
+                                }
+                                out.push(NasrAirspace {
+                                    designator: des.clone(),
+                                    name: name.clone(),
+                                    type_: type_.clone(),
+                                    lower: v.lower,
+                                    upper: v.upper,
+                                    coordinates: ring,
+                                });
+                            }
+                        }
+                        in_airspace = false;
+                    }
+                    _ => {}
                 }
-                in_airspace = false;
             }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
@@ -866,6 +1241,7 @@ fn parse_points(csv_zip: &mut ZipArchive<Cursor<Vec<u8>>>) -> Result<Vec<NasrPoi
                     .get("ICAO_REGION_CODE")
                     .map(|x| x.trim().to_string())
                     .filter(|x| !x.is_empty()),
+                ..Default::default()
             });
         }
     }
@@ -899,6 +1275,9 @@ fn parse_points(csv_zip: &mut ZipArchive<Cursor<Vec<u8>>>) -> Result<Vec<NasrPoi
                     .get("REGION_CODE")
                     .map(|x| x.trim().to_string())
                     .filter(|x| !x.is_empty()),
+                channel: text(row.get("CHAN")),
+                status: text(row.get("NAV_STATUS")),
+                hours: text(row.get("OPER_HOURS")),
             });
         }
     }
@@ -929,12 +1308,18 @@ fn parse_points(csv_zip: &mut ZipArchive<Cursor<Vec<u8>>>) -> Result<Vec<NasrPoi
                         .get("REGION_CODE")
                         .map(|x| x.trim().to_string())
                         .filter(|x| !x.is_empty()),
+                    ..Default::default()
                 });
             }
         }
     }
 
     Ok(points)
+}
+
+/// A field of a CSV row, trimmed, if not empty.
+fn text(value: Option<&String>) -> Option<String> {
+    value.map(|x| x.trim().to_string()).filter(|x| !x.is_empty())
 }
 
 fn parse_airways(csv_zip: &mut ZipArchive<Cursor<Vec<u8>>>) -> Result<Vec<NasrAirwaySegment>, ThrustError> {
@@ -1074,6 +1459,14 @@ fn parse_procedure_legs(
                     .get("NEXT_POINT")
                     .map(|x| x.trim().to_string())
                     .filter(|x| !x.is_empty()),
+                transition: row
+                    .get("TRANSITION_COMPUTER_CODE")
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty()),
+                airports: row
+                    .get("ARPT_RWY_ASSOC")
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty()),
             })
         })
         .collect::<Vec<_>>();
@@ -1181,7 +1574,7 @@ impl crate::data::eurocontrol::database::AirwayDatabase {
     /// points with this identifier, the closest to the previous point of the
     /// airway is taken.
     pub fn from_nasr<P: AsRef<Path>>(path: P) -> Result<Self, ThrustError> {
-        use crate::data::core::aixm::route_segment::PointReference;
+        use crate::data::core::aixm51::route_segment::PointReference;
 
         let mut bundle = open_csv_bundle(&path)?;
         let data = parse_field15_data_from_csv_bundle(&mut bundle)?;
@@ -1255,11 +1648,12 @@ impl crate::data::eurocontrol::database::AirwayDatabase {
                 chains.push((designator, idents));
             }
         }
-        let resolve = |idents: &[String]| -> Vec<PointReference> {
-            let mut points: Vec<PointReference> = vec![];
+        let resolve_each = |idents: &[String]| -> Vec<Option<PointReference>> {
+            let mut points: Vec<Option<PointReference>> = vec![];
             let mut last: Option<(f64, f64)> = None;
             for (j, ident) in idents.iter().enumerate() {
                 let Some(candidates) = by_ident.get(&ident.trim().to_uppercase()) else {
+                    points.push(None);
                     continue;
                 };
                 // the first point: the closest to the next one
@@ -1285,136 +1679,105 @@ impl crate::data::eurocontrol::database::AirwayDatabase {
                     .iter()
                     .filter(|p| distance(p) < closest + 0.5)
                     .min_by(|a, b| rank(a).cmp(&rank(b)).then(distance(a).total_cmp(&distance(b))));
-                if let Some((reference, lat, lon)) = best {
-                    points.push(reference.clone());
+                points.push(best.map(|(reference, _, _)| reference.clone()));
+                if let Some((_, lat, lon)) = best {
                     last = Some((*lat, *lon));
                 }
             }
             points
         };
         for (i, (designator, idents)) in chains.iter().enumerate() {
-            let points = resolve(idents);
+            let points: Vec<PointReference> = resolve_each(idents).into_iter().flatten().collect();
             database.add_route(&format!("faa_nasr/route/{designator}/{i}"), designator, &points);
         }
 
-        // SIDs (DP_RTE.csv, code LBSTA8.LBSTA) and STARs (STAR_RTE.csv, code
-        // ROBUC.ROBUC3): bodies and transitions, their points listed from
-        // the airport side, so in the reverse order of flight; bodies with
-        // the airports they serve (ARPT_RWY_ASSOC: BOS/09, by FAA code)
-        let icao: HashMap<String, String> = data
-            .points
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.kind == "AIRPORT")
-            .fold(
-                HashMap::new(),
-                |mut acc: HashMap<(u64, u64), Vec<(usize, String)>>, (i, p)| {
-                    acc.entry((p.latitude.to_bits(), p.longitude.to_bits()))
-                        .or_default()
-                        .push((i, p.identifier.trim().to_uppercase()));
-                    acc
-                },
-            )
-            .into_values()
-            .flat_map(|group| {
-                let four = group.iter().find(|(_, id)| id.len() == 4).cloned();
-                group.into_iter().filter_map(move |(_, id)| {
-                    four.as_ref()
-                        .map(|(j, four)| (id, format!("faa_nasr/AIRPORT/{four}/{j}")))
-                })
-            })
-            .collect();
-        for (file, departure) in [("DP_RTE.csv", true), ("STAR_RTE.csv", false)] {
-            let rows = read_csv_rows(&mut bundle, file).unwrap_or_default();
-            let code_field = if departure {
-                "DP_COMPUTER_CODE"
-            } else {
-                "STAR_COMPUTER_CODE"
-            };
-            // (code, portion, route name, body, transition) -> (seq, point, airports)
-            let mut groups: HashMap<ProcedureKey, Vec<(i64, String, String)>> = HashMap::new();
-            for row in &rows {
-                let field = |k: &str| row.get(k).map(|v| v.trim().to_uppercase()).unwrap_or_default();
-                let key = (
-                    field(code_field),
-                    field("ROUTE_PORTION_TYPE"),
-                    field("ROUTE_NAME"),
-                    field("BODY_SEQ"),
-                    field("TRANSITION_COMPUTER_CODE"),
-                );
-                let seq = field("POINT_SEQ").parse::<i64>().unwrap_or(0);
-                groups
-                    .entry(key)
-                    .or_default()
-                    .push((seq, field("POINT"), field("ARPT_RWY_ASSOC")));
+        // SIDs and STARs: bodies with the airports and runways they serve,
+        // and transitions
+        let icao = nasr_airport_icao(&data.points);
+        for (i, (mut record, airport, idents)) in
+            nasr_procedures(&data.sid_legs, &data.star_legs).into_iter().enumerate()
+        {
+            let resolved = resolve_each(&idents);
+            if resolved.iter().flatten().count() < 2 {
+                continue;
             }
-            let mut keys: Vec<_> = groups.keys().cloned().collect();
-            keys.sort();
-            for (i, key) in keys.iter().enumerate() {
-                let mut legs = groups[key].clone();
-                legs.sort_by_key(|(seq, _, _)| -seq);
-                let code = &key.0;
-                let designator = if departure {
-                    code.split('.').next().unwrap_or(code)
-                } else {
-                    code.split('.').nth(1).unwrap_or(code)
-                };
-                let idents: Vec<String> = legs
-                    .iter()
-                    .map(|(_, p, _)| p.clone())
-                    .filter(|p| !p.is_empty())
-                    .collect();
-                let points = resolve(&idents);
-                if points.len() < 2 {
-                    continue;
-                }
-                let mut airports: Vec<String> = legs
-                    .iter()
-                    .flat_map(|(_, _, a)| {
-                        a.split(',')
-                            .map(|x| x.trim().split('/').next().unwrap_or("").to_string())
-                    })
-                    .filter(|a| !a.is_empty())
-                    .filter_map(|a| icao.get(&a).cloned())
-                    .collect();
-                airports.sort();
-                airports.dedup();
-                let kind = if departure { "sid" } else { "star" };
-                if airports.is_empty() {
-                    database.add_procedure(
-                        &format!("faa_nasr/{kind}/{code}/{i}"),
-                        departure,
-                        designator,
-                        None,
-                        &points,
-                    );
-                }
-                for airport in airports {
-                    database.add_procedure(
-                        &format!("faa_nasr/{kind}/{code}/{i}/{airport}"),
-                        departure,
-                        designator,
-                        Some(airport),
-                        &points,
-                    );
-                }
-            }
+            // the FAA code of the airports without ICAO code (`57C`)
+            record.airport = airport.clone().filter(|a| !icao.contains_key(a));
+            let airport = airport
+                .and_then(|a| icao.get(&a))
+                .map(|(four, j)| format!("faa_nasr/AIRPORT/{four}/{j}"));
+            database.add_procedure(
+                &format!("faa_nasr/{}/{}/{i}", record.kind, record.designator),
+                record,
+                airport,
+                resolved,
+            );
         }
         Ok(database)
     }
 }
 
-/// A SID or STAR body or transition of the NASR: code, route portion, route
-/// name, body sequence, transition code.
-type ProcedureKey = (String, String, String, String, String);
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        build_procedure_records, open_csv_bundle_from_bytes, read_csv_rows, NasrAirwayPointRecord, NasrProcedureLeg,
-    };
+    #[test]
+    fn saa_airspaces() {
+        use super::{parse_saa_xml_airspaces, saa_flight_level};
+        assert_eq!(saa_flight_level("GND", Some("FT")), Some(0.0));
+        assert_eq!(saa_flight_level("15000", Some("FT")), Some(150.0));
+        assert_eq!(saa_flight_level("270", Some("FL")), Some(270.0));
+        assert_eq!(saa_flight_level("UNL", Some("OTHER")), None);
+        let volume = |op: &str, lower: &str, upper: &str, ring: &str| {
+            format!(
+                "<AirspaceGeometryComponent><operation>{op}</operation><theAirspaceVolume><AirspaceVolume>\
+                 {upper}{lower}<horizontalProjection><Surface><patches><PolygonPatch><exterior>{ring}\
+                 </exterior></PolygonPatch></patches></Surface></horizontalProjection></AirspaceVolume>\
+                 </theAirspaceVolume></AirspaceGeometryComponent>"
+            )
+        };
+        let square = "<LinearRing><pos>-117.0 33.0</pos><pos>-116.0 33.0</pos><pos>-116.0 34.0</pos>\
+                      <pos>-117.0 33.0</pos></LinearRing>";
+        let circle = "<Ring><curveMember><Curve><segments><CircleByCenterPoint><pointProperty><Point>\
+                      <pos>-116.5 33.5</pos></Point></pointProperty><radius uom=\"NM\">5</radius>\
+                      </CircleByCenterPoint></segments></Curve></curveMember></Ring>";
+        let xml = format!(
+            "<SaaMessage><hasMember><Airspace><timeSlice><AirspaceTimeSlice><designator>R9999</designator>\
+             <name>R-9999 TEST, CA</name><geometryComponent>{}</geometryComponent>\
+             <geometryComponent>{}</geometryComponent><extension><AirspaceExtension><suaType>RA</suaType>\
+             </AirspaceExtension></extension></AirspaceTimeSlice></timeSlice></Airspace></hasMember></SaaMessage>",
+            volume(
+                "BASE",
+                "<lowerLimit uom=\"FT\">GND</lowerLimit>",
+                "<upperLimit uom=\"FL\">270</upperLimit>",
+                square
+            ) + &volume("SUBTR", "", "", circle),
+            volume(
+                "UNION",
+                "<lowerLimit uom=\"FT\">15000</lowerLimit>",
+                "<upperLimit uom=\"OTHER\">UNL</upperLimit>",
+                circle
+            ),
+        );
+        let airspaces = parse_saa_xml_airspaces(xml.as_bytes());
+        // the subtracted volume is left aside
+        assert_eq!(airspaces.len(), 2);
+        let (base, union) = (&airspaces[0], &airspaces[1]);
+        assert_eq!(base.designator, "R9999");
+        assert_eq!(base.type_.as_deref(), Some("R"));
+        assert_eq!((base.lower, base.upper), (Some(0.0), Some(270.0)));
+        // (longitude, latitude), closed
+        assert_eq!(base.coordinates[1], (-116.0, 33.0));
+        assert_eq!(base.coordinates.first(), base.coordinates.last());
+        assert_eq!((union.lower, union.upper), (Some(150.0), None));
+        // a circle of 5 NM around its center
+        assert!(union.coordinates.len() > 60);
+        assert!(union.coordinates.iter().all(|(lon, lat)| {
+            let (dx, dy) = ((lon + 116.5) * 33.5f64.to_radians().cos() * 60.0, (lat - 33.5) * 60.0);
+            ((dx * dx + dy * dy).sqrt() - 5.0).abs() < 0.05
+        }));
+    }
+
+    use super::{nasr_procedures, open_csv_bundle_from_bytes, read_csv_rows, NasrProcedureLeg};
     use crate::data::field15::{Connector, Field15Element, Field15Parser};
-    use std::collections::HashMap;
     use std::io::{Cursor, Write};
     use zip::write::SimpleFileOptions;
     use zip::ZipWriter;
@@ -1475,75 +1838,80 @@ mod tests {
         assert!(name.contains('�'));
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn leg(
+        kind: &str,
+        code: &str,
+        portion: &str,
+        seq: i32,
+        point: &str,
+        next: &str,
+        transition: &str,
+        airports: &str,
+    ) -> NasrProcedureLeg {
+        let text = |s: &str| Some(s.to_string()).filter(|s| !s.is_empty());
+        NasrProcedureLeg {
+            procedure_kind: kind.to_string(),
+            procedure_id: code.to_string(),
+            route_portion_type: portion.to_string(),
+            route_name: None,
+            body_seq: Some(1),
+            point_seq: Some(seq),
+            point: point.to_string(),
+            next_point: text(next),
+            transition: text(transition),
+            airports: text(airports),
+        }
+    }
+
     #[test]
-    fn build_procedure_records_includes_sid_and_star_examples_from_notebook() {
-        let mut point_index = HashMap::new();
-        point_index.insert(
-            "FISTO".to_string(),
-            NasrAirwayPointRecord {
-                code: "FISTO".to_string(),
-                raw_code: "FISTO".to_string(),
-                kind: "fix".to_string(),
-                latitude: 43.60,
-                longitude: 1.20,
-            },
+    fn procedures_with_runways_and_transitions() {
+        let sid_legs = vec![
+            leg("SID", "LBSTA8.LBSTA", "BODY", 10, "CLAWW", "SHAUN", "", "BOS/09"),
+            leg("SID", "LBSTA8.LBSTA", "BODY", 20, "SHAUN", "LBSTA", "", "BOS/09"),
+            leg("SID", "LBSTA8.LBSTA", "BODY", 30, "LBSTA", "", "", "BOS/09"),
+            leg(
+                "SID",
+                "LBSTA8.LBSTA",
+                "TRANSITION",
+                10,
+                "LBSTA",
+                "SAPPO",
+                "LBSTA8.SAPPO",
+                "",
+            ),
+            leg("SID", "LBSTA8.LBSTA", "TRANSITION", 20, "SAPPO", "", "LBSTA8.SAPPO", ""),
+        ];
+        // points listed from the end
+        let star_legs = vec![
+            leg("STAR", "ROBUC.ROBUC3", "BODY", 10, "BBOGG", "", "", "BOS/32, BOS/33L"),
+            leg(
+                "STAR",
+                "ROBUC.ROBUC3",
+                "BODY",
+                20,
+                "ROBUC",
+                "BBOGG",
+                "",
+                "BOS/32, BOS/33L",
+            ),
+        ];
+        let procedures = nasr_procedures(&sid_legs, &star_legs);
+        assert_eq!(procedures.len(), 3);
+        let (body, airport, idents) = &procedures[0];
+        assert_eq!((body.kind.as_str(), body.designator.as_str()), ("SID", "LBSTA8"));
+        assert_eq!(
+            (airport.as_deref(), body.runways.clone()),
+            (Some("BOS"), vec!["09".to_string()])
         );
-        point_index.insert(
-            "KEPER".to_string(),
-            NasrAirwayPointRecord {
-                code: "KEPER".to_string(),
-                raw_code: "KEPER".to_string(),
-                kind: "fix".to_string(),
-                latitude: 49.50,
-                longitude: 2.30,
-            },
-        );
-
-        let sid_legs = vec![NasrProcedureLeg {
-            procedure_kind: "SID".to_string(),
-            procedure_id: "FISTO5A".to_string(),
-            route_portion_type: "COMMON".to_string(),
-            route_name: None,
-            body_seq: Some(1),
-            point_seq: Some(1),
-            point: "FISTO".to_string(),
-            next_point: None,
-        }];
-
-        let star_legs = vec![NasrProcedureLeg {
-            procedure_kind: "STAR".to_string(),
-            procedure_id: "KEPER9E".to_string(),
-            route_portion_type: "COMMON".to_string(),
-            route_name: None,
-            body_seq: Some(1),
-            point_seq: Some(1),
-            point: "KEPER".to_string(),
-            next_point: None,
-        }];
-
-        let procedures = build_procedure_records(
-            &point_index,
-            vec!["FISTO5A".to_string()],
-            vec!["KEPER9E".to_string()],
-            sid_legs,
-            star_legs,
-        );
-
-        let sid = procedures
-            .iter()
-            .find(|p| p.name == "FISTO5A")
-            .expect("missing SID FISTO5A");
-        assert_eq!(sid.procedure_kind, "SID");
-        assert_eq!(sid.route_class.as_deref(), Some("DP"));
-        assert_eq!(sid.points.first().map(|p| p.code.as_str()), Some("FISTO"));
-
-        let star = procedures
-            .iter()
-            .find(|p| p.name == "KEPER9E")
-            .expect("missing STAR KEPER9E");
-        assert_eq!(star.procedure_kind, "STAR");
-        assert_eq!(star.route_class.as_deref(), Some("AP"));
-        assert_eq!(star.points.first().map(|p| p.code.as_str()), Some("KEPER"));
+        assert_eq!(idents, &["CLAWW", "SHAUN", "LBSTA"]);
+        let (transition, airport, idents) = &procedures[1];
+        assert_eq!(transition.transition.as_deref(), Some("SAPPO"));
+        assert_eq!((airport.as_deref(), idents.len()), (Some("BOS"), 2));
+        let (star, _, idents) = &procedures[2];
+        assert_eq!(star.designator, "ROBUC3");
+        assert_eq!(star.runways, ["32", "33L"]);
+        assert_eq!(idents, &["ROBUC", "BBOGG"]);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use crate::error::ThrustError;
-use chrono::{Datelike, Duration, NaiveDate};
+use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
 
 const AIRAC_EPOCH: (i32, u32, u32) = (1998, 1, 29);
 
@@ -58,6 +58,45 @@ fn parse_airac_code(airac_code: &str) -> Result<(i32, u32), ThrustError> {
     Ok((2000 + yy, cc))
 }
 
+/// The entry in effect at `when`, among entries sorted by effective time
+/// (then version): the latest one effective at or before `when`, its
+/// latest version; without `when`, the latest one. Before them all, the
+/// earliest one, with `in_effect` false. `None` only without entries.
+///
+/// This is the one rule to choose an edition of a collection of files
+/// (AIRAC cycles of EUROCONTROL, archives of China, exports of the SIA,
+/// NASR subscriptions, editions of aiploader).
+pub fn select<T>(
+    entries: &[T],
+    when: Option<DateTime<Utc>>,
+    effective: impl Fn(&T) -> Option<DateTime<Utc>>,
+) -> Option<Selected<'_, T>> {
+    let Some(when) = when else {
+        return entries.last().map(|entry| Selected { entry, in_effect: true });
+    };
+    match entries.iter().rfind(|e| effective(e).is_some_and(|t| t <= when)) {
+        Some(entry) => Some(Selected { entry, in_effect: true }),
+        None => entries.first().map(|entry| Selected {
+            entry,
+            in_effect: false,
+        }),
+    }
+}
+
+/// An entry chosen by [`select`].
+#[derive(Debug, Clone, Copy)]
+pub struct Selected<'a, T> {
+    pub entry: &'a T,
+    /// Whether it is in effect at the date asked for (false: the earliest
+    /// entry, all of them being later)
+    pub in_effect: bool,
+}
+
+/// The start of a day, in UTC.
+pub fn day_start(date: NaiveDate) -> DateTime<Utc> {
+    date.and_hms_opt(0, 0, 0).expect("midnight").and_utc()
+}
+
 fn airac_epoch() -> NaiveDate {
     NaiveDate::from_ymd_opt(AIRAC_EPOCH.0, AIRAC_EPOCH.1, AIRAC_EPOCH.2).expect("Invalid AIRAC epoch")
 }
@@ -79,6 +118,22 @@ mod tests {
         let (begin, end) = airac_interval(&code).expect("valid interval");
         assert_eq!(begin, effective);
         assert_eq!(end, begin + Duration::days(28));
+    }
+
+    #[test]
+    fn select_in_effect() {
+        let day = |d| day_start(NaiveDate::parse_from_str(d, "%Y-%m-%d").unwrap());
+        let entries = ["2026-10-29", "2026-11-26", "2026-11-26"];
+        let pick = |when: Option<DateTime<Utc>>| {
+            let s = select(&entries, when, |e| Some(day(e))).unwrap();
+            entries.iter().position(|e| std::ptr::eq(e, s.entry)).unwrap()
+        };
+        assert_eq!(pick(None), 2);
+        assert_eq!(pick(Some(day("2026-12-01"))), 2); // the latest version
+        assert_eq!(pick(Some(day("2026-11-01"))), 0);
+        let before = select(&entries, Some(day("2025-01-01")), |e| Some(day(e))).unwrap();
+        assert!(!before.in_effect);
+        assert!(select::<&str>(&[], None, |_| None).is_none());
     }
 
     #[test]

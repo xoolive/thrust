@@ -3,6 +3,7 @@ pub mod airspaces;
 pub mod freeroute;
 pub mod navpoints;
 pub mod procedures;
+pub mod records;
 pub mod routes;
 
 use std::fs::File;

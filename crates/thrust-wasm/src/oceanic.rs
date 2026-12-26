@@ -26,6 +26,14 @@ pub fn parse_faa_nat(json: &str) -> Result<JsValue, JsValue> {
     to_js(&tracks)
 }
 
+/// Parse the text page of North Atlantic tracks of the FAA
+/// (https://notams.aim.faa.gov/nat.html), the fallback of the JSON feed.
+/// The year dates the validity periods.
+#[wasm_bindgen(js_name = parseFaaNatText, unchecked_return_type = "OceanicTrack[]")]
+pub fn parse_faa_nat_text(text: &str, year: i32) -> Result<JsValue, JsValue> {
+    to_js(&oceanic::parse_faa_nat_text(text, year))
+}
+
 /// Places the named points of tracks with the navigation points of a
 /// resolver (shared by `resolveTracks` of each resolver).
 pub(crate) fn resolve_tracks(

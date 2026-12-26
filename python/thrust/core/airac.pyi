@@ -13,3 +13,7 @@ def airac_interval(airac_code: str) -> tuple[str, str]: ...
 def aixm_archives(path: str) -> list[AixmArchive]:
     """The archives of the AIP data set of China at a path (an archive or a
     directory of archives), by effective time."""
+
+def sia_france_exports(path: str) -> list[AixmArchive]:
+    """The exports of the SIA (France) at a path (an export, or a folder of
+    exports, in it or in its sub-folders), by effective date and version."""

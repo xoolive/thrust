@@ -1,0 +1,46 @@
+name: Private AIRAC data
+description: >
+  Checks out the private repository xoolive/traffic_data (Git LFS) and copies
+  the sources that cannot be downloaded publicly (SIA France export, aiploader
+  archives, eAIP China data set) into $AIRAC_DATA. Nothing is uploaded as an
+  artifact: the eAIP China files must not be redistributed. Without a token
+  (pull requests from forks), the step does nothing and the tests of these
+  sources are skipped.
+
+inputs:
+  token:
+    description: A token with read access to xoolive/traffic_data
+    required: false
+    default: ""
+  sources:
+    description: The sub-folders of traffic_data/airac to copy
+    default: "sia_france aiploader eaipchina"
+
+runs:
+  using: composite
+  steps:
+    - name: Checkout the private repository
+      if: inputs.token != ''
+      uses: actions/checkout@v6
+      with:
+        repository: xoolive/traffic_data
+        token: ${{ inputs.token }}
+        persist-credentials: false
+        path: ./.ci-cache/traffic_data
+
+    - name: Git LFS pull and copy into AIRAC_DATA
+      if: inputs.token != ''
+      shell: bash
+      working-directory: ./.ci-cache/traffic_data
+      env:
+        TOKEN: ${{ inputs.token }}
+        SOURCES: ${{ inputs.sources }}
+      run: |
+        include=$(printf 'airac/%s/**,' $SOURCES)
+        git remote set-url origin "https://x-access-token:${TOKEN}@github.com/xoolive/traffic_data.git"
+        git lfs pull --include "${include%,}"
+        git remote set-url origin https://github.com/xoolive/traffic_data.git
+        mkdir -p "$AIRAC_DATA"
+        for source in $SOURCES; do
+          cp -R "airac/$source" "$AIRAC_DATA/"
+        done

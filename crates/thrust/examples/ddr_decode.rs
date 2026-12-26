@@ -41,7 +41,7 @@ fn main() {
                 }
 
                 match parse_spc_file(spc) {
-                    Ok(spc) => println!("- collapsed sector relations: {}", spc.len()),
+                    Ok(spc) => println!("- collapsed sectors: {}", spc.sectors.len()),
                     Err(e) => eprintln!("- spc: error {e}"),
                 }
             } else {

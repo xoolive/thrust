@@ -132,7 +132,7 @@ function assertCoreEurocontrolEntities(
 const inputs = loadEurocontrolInputs();
 if (!inputs) {
   throw new Error(
-    "THRUST_AIXM_PATH/THRUST_DDR_PATH data is required for eurocontrol.spec.ts",
+    "AIRAC_DATA/eurocontrol_aixm/AIRAC_2413 and the DDR 2111 zip in AIRAC_DATA/eurocontrol_ddr are required for eurocontrol.spec.ts",
   );
 } else {
   const wasmModule = await loadWasmModule();
@@ -148,6 +148,42 @@ if (!inputs) {
   assertCoreEurocontrolEntities(ddrResolver, "DDR", {
     checkRouteClass: true,
   });
+
+  // the SIDs: all the variants of a designator, with their legs (AIXM:
+  // the vertical limits; DDR: the points only), without runway
+  type Procedure = {
+    designator: string;
+    database_designator?: string;
+    airport?: string;
+    runways: string[];
+    legs: Array<{ fix?: string; altitude?: { condition?: string } }>;
+  };
+  const aixmSids = aixmResolver.resolve_sid("AGOPA6A", "LFPG", "27L") as Procedure[];
+  if (aixmSids.length !== 1 || aixmSids[0].airport !== "LFPG") {
+    throw new Error(`[AIXM] Unexpected AGOPA6A: ${JSON.stringify(aixmSids)}`);
+  }
+  if (aixmSids[0].legs.at(-1)?.fix !== "AGOPA") {
+    throw new Error("[AIXM] AGOPA6A should end at AGOPA");
+  }
+  if (!aixmSids[0].legs.some((leg) => leg.altitude?.condition)) {
+    throw new Error("[AIXM] AGOPA6A should have altitude constraints");
+  }
+  // the designator of the navigation databases (ARINC 424): AGOP6A
+  const shortSids = aixmResolver.resolve_sid("AGOP6A", "LFPG", "27L") as Procedure[];
+  if (
+    shortSids.length !== 1 ||
+    shortSids[0].designator !== "AGOPA6A" ||
+    shortSids[0].database_designator !== "AGOP6A"
+  ) {
+    throw new Error(`[AIXM] Unexpected AGOP6A: ${JSON.stringify(shortSids)}`);
+  }
+  if ((aixmResolver.resolve_star("AGOPA6A") as Procedure[]).length !== 0) {
+    throw new Error("[AIXM] AGOPA6A is not a STAR");
+  }
+  const ddrSids = ddrResolver.resolve_sid("AGOPA5A") as Procedure[];
+  if (ddrSids.length !== 1 || ddrSids[0].legs.at(-1)?.fix !== "AGOPA") {
+    throw new Error(`[DDR] Unexpected AGOPA5A: ${JSON.stringify(ddrSids)}`);
+  }
 
   console.log("eurocontrol.spec.ts passed");
 }

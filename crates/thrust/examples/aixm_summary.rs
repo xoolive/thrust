@@ -5,7 +5,7 @@
 
 use std::{env, path::Path};
 
-use thrust::data::core::aixm::{airspace::parse_airspaces, dataset::parse_aixm_dataset, open};
+use thrust::data::core::aixm51::{airspace::parse_airspaces, dataset::parse_aixm_dataset, open};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let Some(path) = env::args().nth(1) else {

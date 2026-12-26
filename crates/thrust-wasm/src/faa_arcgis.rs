@@ -9,6 +9,7 @@ use crate::models::{
     normalize_airway_name, AirportRecord, AirspaceCompositeRecord, AirspaceLayerRecord, AirspaceRecord, AirwayRecord,
     NavpointRecord,
 };
+use crate::procedures::{ProcedureLeg, ProcedureRecord, Procedures};
 
 fn compose_airspace(records: Vec<AirspaceRecord>) -> Option<AirspaceCompositeRecord> {
     let first = records.first()?;
@@ -22,6 +23,8 @@ fn compose_airspace(records: Vec<AirspaceRecord>) -> Option<AirspaceCompositeRec
             lower: r.lower,
             upper: r.upper,
             coordinates: r.coordinates,
+            point: r.point,
+            radius: r.radius,
         })
         .collect();
 
@@ -44,26 +47,50 @@ pub struct FaaArcgisResolver {
     airspace_index: HashMap<String, Vec<usize>>,
     navaid_index: HashMap<String, Vec<usize>>,
     airway_index: HashMap<String, Vec<usize>>,
-    sid_index: HashMap<String, Vec<usize>>,
-    star_index: HashMap<String, Vec<usize>>,
+    procedures: Procedures,
 }
 
-fn procedure_lookup_keys(name: &str) -> Vec<String> {
-    let upper = name.trim().to_uppercase();
-    if upper.is_empty() {
-        return Vec::new();
-    }
-    let mut out = vec![upper.clone()];
-    let compact = upper.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>();
-    if !compact.is_empty() {
-        out.push(compact.clone());
-        if compact.len() > 4 && compact[compact.len() - 4..].chars().all(|c| c.is_ascii_alphabetic()) {
-            out.push(compact[..compact.len() - 4].to_string());
-        }
-    }
-    out.sort();
-    out.dedup();
-    out
+/// The procedures among the routes (`route_class` `DP` for a SID, `AP` for
+/// a STAR, named after the procedure and the airport: `KEPER9ELFBO`), their
+/// points only. (The ArcGIS services of the FAA publish none at the moment.)
+fn procedures_of(airways: &[AirwayRecord]) -> Vec<ProcedureRecord> {
+    airways
+        .iter()
+        .filter_map(|a| {
+            let kind = match a.route_class.as_deref().map(str::to_uppercase).as_deref() {
+                Some("DP") => thrust::data::procedures::SID,
+                Some("AP") => thrust::data::procedures::STAR,
+                _ => return None,
+            };
+            let name = thrust::data::procedures::normalize_designator(&a.name);
+            let split = name.len().saturating_sub(4);
+            let (designator, airport) = if name.len() > 4 && name[split..].chars().all(|c| c.is_ascii_alphabetic()) {
+                (name[..split].to_string(), Some(name[split..].to_string()))
+            } else {
+                (name, None)
+            };
+            Some(ProcedureRecord {
+                kind: kind.to_string(),
+                designator,
+                airport,
+                source: a.source.clone(),
+                legs: a
+                    .points
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| ProcedureLeg {
+                        sequence: i as u32 + 1,
+                        fix: Some(p.code.clone()),
+                        fix_kind: Some(p.kind.clone()),
+                        latitude: Some(p.latitude),
+                        longitude: Some(p.longitude),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -125,25 +152,11 @@ impl FaaArcgisResolver {
         }
 
         let mut airway_index: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut sid_index: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut star_index: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, a) in airways.iter().enumerate() {
             airway_index.entry(normalize_airway_name(&a.name)).or_default().push(i);
             airway_index.entry(a.name.to_uppercase()).or_default().push(i);
-            match a.route_class.as_deref().map(|s| s.to_uppercase()) {
-                Some(rc) if rc == "DP" => {
-                    for key in procedure_lookup_keys(&a.name) {
-                        sid_index.entry(key).or_default().push(i);
-                    }
-                }
-                Some(rc) if rc == "AP" => {
-                    for key in procedure_lookup_keys(&a.name) {
-                        star_index.entry(key).or_default().push(i);
-                    }
-                }
-                _ => {}
-            }
         }
+        let procedures = Procedures::new(procedures_of(&airways));
 
         Ok(Self {
             airports,
@@ -154,25 +167,8 @@ impl FaaArcgisResolver {
             airspace_index,
             navaid_index,
             airway_index,
-            sid_index,
-            star_index,
+            procedures,
         })
-    }
-
-    fn resolve_procedure_airway_by_kind(&self, kind: &str, name: &str) -> Option<AirwayRecord> {
-        let index = match kind {
-            "SID" => &self.sid_index,
-            "STAR" => &self.star_index,
-            _ => return None,
-        };
-        for key in procedure_lookup_keys(name) {
-            if let Some(i) = index.get(&key).and_then(|idx| idx.first()).copied() {
-                if let Some(item) = self.airways.get(i) {
-                    return Some(item.clone());
-                }
-            }
-        }
-        None
     }
 
     #[wasm_bindgen(unchecked_return_type = "AirportRecord[]")]
@@ -182,12 +178,14 @@ impl FaaArcgisResolver {
 
     #[wasm_bindgen(unchecked_return_type = "NavpointRecord[]")]
     pub fn fixes(&self) -> Result<JsValue, JsValue> {
-        serde_wasm_bindgen::to_value(&self.navaids).map_err(|e| JsValue::from_str(&e.to_string()))
+        serde_wasm_bindgen::to_value(&crate::models::of_kind(&self.navaids, "fix"))
+            .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     #[wasm_bindgen(unchecked_return_type = "NavpointRecord[]")]
     pub fn navaids(&self) -> Result<JsValue, JsValue> {
-        serde_wasm_bindgen::to_value(&self.navaids).map_err(|e| JsValue::from_str(&e.to_string()))
+        serde_wasm_bindgen::to_value(&crate::models::of_kind(&self.navaids, "navaid"))
+            .map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     #[wasm_bindgen(unchecked_return_type = "AirwayRecord[]")]
@@ -231,39 +229,13 @@ impl FaaArcgisResolver {
 
     #[wasm_bindgen(unchecked_return_type = "NavpointRecord | undefined")]
     pub fn resolve_fix(&self, code: String) -> Result<JsValue, JsValue> {
-        let key = code.to_uppercase();
-        // Prefer records with kind == "fix"; fall back to the first match.
-        let item = self
-            .navaid_index
-            .get(&key)
-            .and_then(|indices| {
-                indices
-                    .iter()
-                    .filter_map(|&i| self.navaids.get(i))
-                    .find(|r| r.kind == "fix")
-                    .or_else(|| indices.first().and_then(|&i| self.navaids.get(i)))
-            })
-            .cloned();
-
+        let item = crate::models::find_kind(&self.navaid_index, &self.navaids, &code, "fix");
         serde_wasm_bindgen::to_value(&item).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     #[wasm_bindgen(unchecked_return_type = "NavpointRecord | undefined")]
     pub fn resolve_navaid(&self, code: String) -> Result<JsValue, JsValue> {
-        let key = code.to_uppercase();
-        // Prefer records with kind == "navaid"; fall back to the first match.
-        let item = self
-            .navaid_index
-            .get(&key)
-            .and_then(|indices| {
-                indices
-                    .iter()
-                    .filter_map(|&i| self.navaids.get(i))
-                    .find(|r| r.kind == "navaid")
-                    .or_else(|| indices.first().and_then(|&i| self.navaids.get(i)))
-            })
-            .cloned();
-
+        let item = crate::models::find_kind(&self.navaid_index, &self.navaids, &code, "navaid");
         serde_wasm_bindgen::to_value(&item).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
@@ -280,16 +252,49 @@ impl FaaArcgisResolver {
         serde_wasm_bindgen::to_value(&item).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
-    #[wasm_bindgen(unchecked_return_type = "AirwayRecord | undefined")]
-    pub fn resolve_sid(&self, name: String) -> Result<JsValue, JsValue> {
-        let item = self.resolve_procedure_airway_by_kind("SID", &name);
-        serde_wasm_bindgen::to_value(&item).map_err(|e| JsValue::from_str(&e.to_string()))
+    /// The procedures (none in the ArcGIS services of the FAA so far).
+    #[wasm_bindgen(unchecked_return_type = "ProcedureRecord[]")]
+    pub fn procedures(&self) -> Result<JsValue, JsValue> {
+        serde_wasm_bindgen::to_value(&self.procedures.records).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
-    #[wasm_bindgen(unchecked_return_type = "AirwayRecord | undefined")]
-    pub fn resolve_star(&self, name: String) -> Result<JsValue, JsValue> {
-        let item = self.resolve_procedure_airway_by_kind("STAR", &name);
-        serde_wasm_bindgen::to_value(&item).map_err(|e| JsValue::from_str(&e.to_string()))
+    /// The SIDs of a designator, at an airport, for a runway, joined with a
+    /// transition, each when given: all of them.
+    #[wasm_bindgen(unchecked_return_type = "ProcedureRecord[]")]
+    pub fn resolve_sid(
+        &self,
+        name: String,
+        airport: Option<String>,
+        runway: Option<String>,
+        transition: Option<String>,
+    ) -> Result<JsValue, JsValue> {
+        let items = self.procedures.resolve(
+            thrust::data::procedures::SID,
+            &name,
+            airport.as_deref(),
+            runway.as_deref(),
+            transition.as_deref(),
+        );
+        serde_wasm_bindgen::to_value(&items).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// The STARs of a designator (see `resolve_sid`).
+    #[wasm_bindgen(unchecked_return_type = "ProcedureRecord[]")]
+    pub fn resolve_star(
+        &self,
+        name: String,
+        airport: Option<String>,
+        runway: Option<String>,
+        transition: Option<String>,
+    ) -> Result<JsValue, JsValue> {
+        let items = self.procedures.resolve(
+            thrust::data::procedures::STAR,
+            &name,
+            airport.as_deref(),
+            runway.as_deref(),
+            transition.as_deref(),
+        );
+        serde_wasm_bindgen::to_value(&items).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     #[wasm_bindgen(unchecked_return_type = "AirportRecord | undefined")]
@@ -399,8 +404,8 @@ impl FaaArcgisResolver {
 
         let expand_procedure_from_entry =
             |kind: &str, procedure_name: &str, entry: &WasmPoint, segs: &mut Vec<RouteSegment>| -> Option<WasmPoint> {
-                let airway = self.resolve_procedure_airway_by_kind(kind, procedure_name)?;
-                let pts = &airway.points;
+                let pts = self.procedures.points(kind, procedure_name)?;
+                let pts = &pts;
                 if pts.len() < 2 {
                     return None;
                 }
@@ -551,15 +556,8 @@ impl FaaArcgisResolver {
 
 #[cfg(test)]
 mod tests {
-    use super::{procedure_lookup_keys, FaaArcgisResolver};
+    use super::{procedures_of, FaaArcgisResolver, Procedures};
     use crate::models::{AirwayPointRecord, AirwayRecord};
-
-    #[test]
-    fn procedure_lookup_keys_extracts_base_designator() {
-        let keys = procedure_lookup_keys("KEPER9ELFBO");
-        assert!(keys.contains(&"KEPER9ELFBO".to_string()));
-        assert!(keys.contains(&"KEPER9E".to_string()));
-    }
 
     #[test]
     fn resolve_star_uses_ap_airway_records() {
@@ -592,18 +590,12 @@ mod tests {
             airspace_index: std::collections::HashMap::new(),
             navaid_index: std::collections::HashMap::new(),
             airway_index: std::collections::HashMap::new(),
-            sid_index: std::collections::HashMap::new(),
-            star_index: {
-                let mut m = std::collections::HashMap::new();
-                m.insert("KEPER9E".to_string(), vec![0]);
-                m
-            },
+            procedures: Procedures::default(),
         };
-
-        let star = resolver
-            .resolve_procedure_airway_by_kind("STAR", "KEPER9E")
-            .expect("missing STAR");
-        assert_eq!(star.route_class.as_deref(), Some("AP"));
-        assert_eq!(star.name, "KEPER9ELFBO");
+        let procedures = Procedures::new(procedures_of(&resolver.airways));
+        let stars = procedures.resolve("STAR", "KEPER9E", Some("LFBO"), None, None);
+        assert_eq!(stars.len(), 1);
+        assert_eq!(stars[0].legs.len(), 2);
+        assert!(procedures.resolve("SID", "KEPER9E", None, None, None).is_empty());
     }
 }

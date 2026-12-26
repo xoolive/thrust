@@ -11,6 +11,7 @@ pub mod field15;
 pub mod intervals;
 pub mod navpoints;
 pub mod oceanic;
+pub mod procedures;
 
 #[pymodule]
 #[pyo3(name = "core")]
@@ -52,6 +53,10 @@ fn thrust(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     let navpoints_mod = navpoints::init(py)?;
     m.add_submodule(&navpoints_mod)?;
     modules.set_item("thrust.core.navpoints", &navpoints_mod)?;
+
+    let procedures_mod = procedures::init(py)?;
+    m.add_submodule(&procedures_mod)?;
+    modules.set_item("thrust.core.procedures", &procedures_mod)?;
 
     Ok(())
 }

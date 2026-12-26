@@ -6,6 +6,7 @@ from .core.airways import (
     DdrAirwaysSource,
     FaaArcgisAirwaysSource,
     NasrAirwaysSource,
+    SiaFranceAirwaysSource,
 )
 
 __all__ = [
@@ -16,4 +17,5 @@ __all__ = [
     "DdrAirwaysSource",
     "FaaArcgisAirwaysSource",
     "NasrAirwaysSource",
+    "SiaFranceAirwaysSource",
 ]

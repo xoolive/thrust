@@ -1,11 +1,7 @@
-use crate::error::ThrustError;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 use crate::data::faa::nasr::NasrPoint;
-
-#[cfg(feature = "net")]
-const FAA_NAT_URL: &str = "https://notams.aim.faa.gov/nat.html";
 
 /// Direction of flight level assignments for a North Atlantic Track.
 ///
@@ -104,24 +100,9 @@ pub struct NatBulletin {
     pub updated_at: Option<String>,
 }
 
-pub fn fetch_nat_bulletin() -> Result<NatBulletin, ThrustError> {
-    #[cfg(not(feature = "net"))]
-    {
-        Err("FAA NAT network fetch is disabled; enable feature 'net'".into())
-    }
-
-    #[cfg(feature = "net")]
-    {
-        let text = reqwest::blocking::Client::new()
-            .get(FAA_NAT_URL)
-            .timeout(std::time::Duration::from_secs(60))
-            .send()?
-            .error_for_status()?
-            .text()?;
-        Ok(parse_nat_bulletin(&text))
-    }
-}
-
+/// Parses a NAT bulletin as a text page (the NOTAMs of Gander and
+/// Shanwick). To fetch the current tracks, use
+/// [`crate::data::oceanic::fetch_faa_nat`].
 pub fn parse_nat_bulletin(raw: &str) -> NatBulletin {
     let mut bulletin = NatBulletin::default();
 

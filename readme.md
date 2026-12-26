@@ -57,6 +57,16 @@ uv run ty check thrust
 uv run pytest tests
 ```
 
+Test data (Rust, Python and TypeScript tests): `AIRAC_DATA`, the folder of the AIRAC data sets, one sub-folder per
+source: `faa_arcgis/` (`faa_airports.json`…), `faa_nasr/`
+(`28DaySubscription_Effective_*.zip`, the latest one is used),
+`eurocontrol_aixm/AIRAC_2413/`, `eurocontrol_ddr/` (the DDR zip of
+AIRAC 2111), `eaipchina/`, `aiploader/`, `sia_france/`. It is read from the
+environment or from the `.env` file of the workspace (Rust, TypeScript). A
+test is skipped when its data is missing (the TypeScript tests fail); with
+`AIRAC_TEST_DOWNLOAD=1`, the FAA data missing are downloaded there first
+(`net` feature for Rust).
+
 WASM packaging:
 
 ```bash

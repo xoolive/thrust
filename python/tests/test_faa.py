@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import os
-from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
+import pytest
 import stamina
 
 from thrust.airac import effective_date_from_airac_code
@@ -20,6 +20,8 @@ from thrust.navpoints import (
 
 ARCGIS_BASE = "https://opendata.arcgis.com/datasets"
 NASR_BASE = "https://nfdc.faa.gov/webContent/28DaySub"
+#: the NASR cycle downloaded when none is there (AIRAC_TEST_DOWNLOAD=1)
+NASR_AIRAC = "2508"
 
 ARCGIS_FILES = {
     "faa_airports.json": "e747ab91a11045e8b3f8a3efd093d3b5_0",
@@ -29,12 +31,17 @@ ARCGIS_FILES = {
 }
 
 
-def _cache_dir() -> Path:
-    return Path(
-        os.getenv(
-            "FAA_TEST_DATA_DIR", str(Path.home() / ".cache" / "thrust-faa")
-        )
-    )
+def _airac_data(source: str) -> Path:
+    """The folder of a source in $AIRAC_DATA (faa_arcgis, faa_nasr): the
+    test is skipped without it."""
+    root = os.getenv("AIRAC_DATA")
+    if not root:
+        pytest.skip("AIRAC_DATA is not set")
+    return Path(root).expanduser() / source
+
+
+def _download_allowed() -> bool:
+    return os.getenv("AIRAC_TEST_DOWNLOAD") == "1"
 
 
 def _download(url: str, target: Path) -> None:
@@ -52,109 +59,34 @@ def _download(url: str, target: Path) -> None:
     target.write_bytes(_fetch_content())
 
 
-def _resolve_nasr_url() -> str:
-    explicit = os.getenv("FAA_NASR_URL")
-    if explicit:
-        return explicit
-
-    airac = os.getenv("FAA_NASR_AIRAC")
-    if airac:
-        preferred = (
-            f"{NASR_BASE}/28DaySubscription_Effective_"
-            f"{effective_date_from_airac_code(airac)}.zip"
-        )
-        try:
-            with httpx.Client(follow_redirects=True, timeout=30.0) as client:
-                head = client.head(preferred)
-                if head.status_code == 405:
-                    probe = client.get(preferred)
-                    if probe.is_success:
-                        return preferred
-                elif head.is_success:
-                    return preferred
-                else:
-                    probe = client.get(preferred)
-                    if probe.is_success:
-                        return preferred
-        except httpx.HTTPError:
-            pass
-
-    now = datetime.now(timezone.utc)
-    candidates: list[str] = []
-    for year in [now.year + 1, now.year, now.year - 1]:
-        yy = year % 100
-        for cycle in range(13, 0, -1):
-            candidates.append(f"{yy:02d}{cycle:02d}")
-
-    for code in candidates:
-        try:
-            effective = effective_date_from_airac_code(code)
-        except ValueError:
-            continue
-        url = f"{NASR_BASE}/28DaySubscription_Effective_{effective}.zip"
-        try:
-            with httpx.Client(follow_redirects=True, timeout=30.0) as client:
-                head = client.head(url)
-                if head.status_code == 405:
-                    probe = client.get(url)
-                    if probe.is_success:
-                        return url
-                elif head.is_success:
-                    return url
-                else:
-                    probe = client.get(url)
-                    if probe.is_success:
-                        return url
-        except httpx.HTTPError:
-            continue
-
-    raise RuntimeError("Could not find a reachable NASR subscription URL")
-
-
-def _nasr_filename_from_url(url: str) -> str:
-    return url.rstrip("/").split("/")[-1]
-
-
 def _ensure_arcgis_files() -> Path:
-    root = _cache_dir() / "arcgis"
+    root = _airac_data("faa_arcgis")
     for filename, dataset_id in ARCGIS_FILES.items():
-        _download(f"{ARCGIS_BASE}/{dataset_id}.geojson", root / filename)
+        path = root / filename
+        if path.exists() and path.stat().st_size > 0:
+            continue
+        if not _download_allowed():
+            pytest.skip(f"{path} is missing (AIRAC_TEST_DOWNLOAD=1)")
+        _download(f"{ARCGIS_BASE}/{dataset_id}.geojson", path)
     return root
 
 
 def _ensure_nasr_zip() -> Path:
-    explicit_file = os.getenv("FAA_NASR_ZIP")
-    if explicit_file:
-        path = Path(explicit_file)
-        if path.exists() and path.stat().st_size > 0:
-            return path
-
-    nasr_root = _cache_dir() / "nasr"
-    if nasr_root.exists():
-        named = sorted(
-            p
-            for p in nasr_root.glob("28DaySubscription_Effective_*.zip")
-            if p.is_file() and p.stat().st_size > 0
-        )
-        if named:
-            return named[-1]
-
-    configured_airac = os.getenv("FAA_NASR_AIRAC")
-    if configured_airac:
-        try:
-            effective = effective_date_from_airac_code(configured_airac)
-            named = nasr_root / f"28DaySubscription_Effective_{effective}.zip"
-            if named.exists() and named.stat().st_size > 0:
-                return named
-        except ValueError:
-            pass
-
-    url = _resolve_nasr_url()
-    target = nasr_root / _nasr_filename_from_url(url)
-    if target.exists() and target.stat().st_size > 0:
-        return target
-    _download(url, target)
-    return target
+    """The latest NASR subscription file in $AIRAC_DATA/faa_nasr."""
+    root = _airac_data("faa_nasr")
+    named = sorted(
+        p
+        for p in root.glob("28DaySubscription_Effective_*.zip")
+        if p.is_file() and p.stat().st_size > 0
+    )
+    if named:
+        return named[-1]
+    if not _download_allowed():
+        pytest.skip(f"no NASR file in {root} (AIRAC_TEST_DOWNLOAD=1)")
+    effective = effective_date_from_airac_code(NASR_AIRAC)
+    name = f"28DaySubscription_Effective_{effective}.zip"
+    _download(f"{NASR_BASE}/{name}", root / name)
+    return root / name
 
 
 def test_faa_arcgis_airports_source_real_data() -> None:

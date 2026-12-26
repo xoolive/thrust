@@ -7,8 +7,8 @@ use chrono::{TimeZone, Utc};
 use zip::{write::SimpleFileOptions, ZipWriter};
 
 use super::*;
-use crate::data::core::aixm::airspace::parse_airspaces;
-use crate::data::core::aixm::dataset::parse_aixm_dataset;
+use crate::data::core::aixm51::airspace::parse_airspaces;
+use crate::data::core::aixm51::dataset::parse_aixm_dataset;
 use crate::data::eurocontrol::aixm::EurocontrolAixmBytes;
 use crate::data::eurocontrol::database::AirwayDatabase;
 
@@ -250,7 +250,7 @@ fn same_dataset_as_eurocontrol_layout() {
     assert_eq!(b.airways[0].source, "eurocontrol_aixm");
 
     // the segments are chained whatever their order
-    let codes = |points: &[crate::data::core::aixm::dataset::AirwayPointRecord]| {
+    let codes = |points: &[crate::data::core::aixm51::dataset::AirwayPointRecord]| {
         points.iter().map(|p| p.code.clone()).collect::<Vec<_>>()
     };
     let mut chained = codes(&a.airways[0].points);
@@ -313,7 +313,8 @@ fn archive_in_effect_at_a_date() {
     assert_eq!(at(2026, 11, 1).unwrap().metadata.airac.as_deref(), Some("2611"));
     let latest = at(2026, 12, 1).unwrap().metadata;
     assert_eq!((latest.airac.as_deref(), latest.version), (Some("2612"), Some(1)));
-    assert!(at(2026, 1, 1).is_err());
+    // before them all: the earliest one (the rule of airac::select)
+    assert_eq!(at(2026, 1, 1).unwrap().metadata.airac.as_deref(), Some("2611"));
     assert_eq!(archives.latest().unwrap().metadata.version, Some(1));
 
     // a directory of archives and a single archive open as AIXM data
@@ -370,4 +371,27 @@ fn merged_datasets_meet_at_shared_points() {
         &segments[0].end,
         crate::data::eurocontrol::database::ResolvedPoint::DesignatedPoint(p) if p.identifier == "qa"
     ));
+}
+
+#[test]
+fn restricted_areas_looked_up_by_name() {
+    use crate::data::core::aixm51::airspace::Airspace;
+    let airspace = |designator: Option<&str>, type_: Option<&str>, name: Option<&str>| Airspace {
+        designator: designator.map(str::to_string),
+        type_: type_.map(str::to_string),
+        name: name.map(str::to_string),
+        ..Default::default()
+    };
+    // a nil designator, the designator as name (China)
+    assert_eq!(
+        airspace(None, Some("R"), Some("ZZ(R)001")).lookup_designator(),
+        Some("ZZ(R)001")
+    );
+    assert_eq!(
+        airspace(Some("ZZZZAPP"), Some("TMA"), Some("APPROACH")).lookup_designator(),
+        Some("ZZZZAPP")
+    );
+    // the parts of other airspaces (EUROCONTROL)
+    assert_eq!(airspace(None, Some("PART"), Some("PART 1")).lookup_designator(), None);
+    assert_eq!(airspace(None, None, Some("PART 1")).lookup_designator(), None);
 }

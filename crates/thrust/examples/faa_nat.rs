@@ -1,55 +1,56 @@
+//! The current North Atlantic tracks of the FAA, their named points placed
+//! with a NASR subscription file if given.
+//!
+//! cargo run --example faa_nat --features net -- [28DaySubscription_Effective_YYYY-MM-DD.zip]
+
+use std::collections::HashMap;
 use std::env;
 
 use thrust::data::faa::nasr::parse_field15_data_from_nasr_zip;
-use thrust::data::faa::nat::{fetch_nat_bulletin, resolve_named_points_with_nasr};
+use thrust::data::oceanic::{fetch_faa_nat, resolve_points};
 
 fn main() {
     let args: Vec<String> = env::args().collect();
     let nasr_zip = args.get(1).map(|s| s.as_str());
 
-    match fetch_nat_bulletin() {
-        Ok(mut bulletin) => {
+    match fetch_faa_nat() {
+        Ok(mut tracks) => {
             if let Some(nasr_zip) = nasr_zip {
                 match parse_field15_data_from_nasr_zip(nasr_zip) {
                     Ok(data) => {
-                        let resolved = resolve_named_points_with_nasr(&mut bulletin, &data.points);
-                        println!("Resolved NAT named points with NASR: {resolved}");
+                        let mut positions: HashMap<String, Vec<(f64, f64)>> = HashMap::new();
+                        for point in &data.points {
+                            let ident = point.identifier.split(':').next().unwrap_or("").to_uppercase();
+                            positions
+                                .entry(ident)
+                                .or_default()
+                                .push((point.latitude, point.longitude));
+                        }
+                        let unresolved =
+                            resolve_points(&mut tracks, |name| positions.get(name).cloned().unwrap_or_default());
+                        println!("NAT named points left without coordinates: {unresolved}");
                     }
                     Err(e) => eprintln!("Could not load NASR points for resolution: {e}"),
                 }
             }
 
-            println!("FAA NAT bulletin");
-            println!("- updated_at: {:?}", bulletin.updated_at);
-            println!("- tmi: {:?}", bulletin.tmi);
-            println!("- tracks: {}", bulletin.tracks.len());
-
-            for track in bulletin.tracks.iter().take(10) {
+            println!("FAA NAT tracks: {}", tracks.len());
+            for track in &tracks {
                 let route = track
-                    .route_points
+                    .points
                     .iter()
-                    .map(|p| {
-                        if let (Some(lat), Some(lon)) = (p.latitude, p.longitude) {
-                            format!("{}({lat:.2},{lon:.2})", p.token)
-                        } else {
-                            p.token.clone()
-                        }
+                    .map(|p| match (p.latitude, p.longitude) {
+                        (Some(lat), Some(lon)) => format!("{}({lat:.2},{lon:.2})", p.name),
+                        _ => p.name.clone(),
                     })
                     .collect::<Vec<_>>()
                     .join(" ");
                 println!(
                     "  - {} dir={:?} route={} east={:?} west={:?}",
-                    track.track_id,
-                    track.direction(),
-                    route,
-                    track.east_levels,
-                    track.west_levels,
+                    track.ident, track.direction, route, track.east_levels, track.west_levels,
                 );
             }
-            if bulletin.tracks.len() > 10 {
-                println!("  ... ({} more tracks)", bulletin.tracks.len() - 10);
-            }
         }
-        Err(e) => eprintln!("Error fetching/parsing FAA NAT bulletin: {e}"),
+        Err(e) => eprintln!("Error fetching/parsing FAA NAT tracks: {e}"),
     }
 }

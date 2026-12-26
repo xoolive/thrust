@@ -1,5 +1,5 @@
 import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -36,12 +36,28 @@ function loadDotEnvFile(): void {
 
 loadDotEnvFile();
 
-const rawCacheRoot = process.env.FAA_TEST_DATA_DIR ?? join(homedir(), ".cache", "thrust-faa");
-const cacheRoot = rawCacheRoot.startsWith("~/")
-  ? join(homedir(), rawCacheRoot.slice(2))
-  : rawCacheRoot;
-const arcgisDir = join(cacheRoot, "arcgis");
-const nasrDir = join(cacheRoot, "nasr");
+const expandHome = (path: string): string => (path.startsWith("~/") ? join(homedir(), path.slice(2)) : path);
+
+// The real data sets, in the folder AIRAC_DATA (one sub-folder per source:
+// faa_arcgis/, faa_nasr/, eurocontrol_aixm/AIRAC_XXXX/, eurocontrol_ddr/),
+// from the environment or the .env file of the workspace. With
+// AIRAC_TEST_DOWNLOAD=1, the FAA data missing are downloaded there.
+function airacData(source: string): string {
+  const root = process.env.AIRAC_DATA;
+  if (!root) {
+    throw new Error("AIRAC_DATA must be set (the folder of the AIRAC data sets)");
+  }
+  return join(expandHome(root), source);
+}
+
+const downloadAllowed = (): boolean => process.env.AIRAC_TEST_DOWNLOAD === "1";
+
+/** The EUROCONTROL data tested, in AIRAC_DATA. */
+const EUROCONTROL_AIXM = "eurocontrol_aixm/AIRAC_2413";
+const EUROCONTROL_DDR = "eurocontrol_ddr/ENV_PostOPS_AIRAC_2111_04NOV2021_With_Airspace_Closure.zip";
+/** The NASR cycle downloaded when none is there (AIRAC_TEST_DOWNLOAD=1). */
+const NASR_AIRAC = "2508";
+
 const ARCGIS_BASE = "https://opendata.arcgis.com/datasets";
 const ARCGIS_DATASETS: Record<string, string> = {
   "faa_airports.json": "e747ab91a11045e8b3f8a3efd093d3b5_0",
@@ -82,10 +98,6 @@ async function requestWithRetry(url: string, init?: RequestInit, attempts = 3): 
   throw lastError instanceof Error ? lastError : new Error(`Failed to fetch ${url}`);
 }
 
-export function getCachePath(...parts: string[]): string {
-  return join(cacheRoot, ...parts);
-}
-
 async function fetchBytes(url: string): Promise<Uint8Array> {
   const response = await requestWithRetry(url, { redirect: "follow" });
   if (!response.ok) {
@@ -95,14 +107,18 @@ async function fetchBytes(url: string): Promise<Uint8Array> {
 }
 
 export async function ensureArcgisCacheFile(filename: string): Promise<string> {
+  const arcgisDir = airacData("faa_arcgis");
   const filePath = join(arcgisDir, filename);
-  if (existsSync(filePath) && readFileSync(filePath).length > 0) {
+  if (existsSync(filePath) && statSync(filePath).size > 0) {
     return filePath;
+  }
+  if (!downloadAllowed()) {
+    throw new Error(`${filePath} is missing (set AIRAC_TEST_DOWNLOAD=1 to download it)`);
   }
 
   const datasetId = ARCGIS_DATASETS[filename];
   if (!datasetId) {
-    throw new Error(`Unknown ArcGIS dataset for cache file: ${filename}`);
+    throw new Error(`Unknown ArcGIS dataset: ${filename}`);
   }
 
   mkdirSync(arcgisDir, { recursive: true });
@@ -110,80 +126,6 @@ export async function ensureArcgisCacheFile(filename: string): Promise<string> {
   const body = await fetchBytes(url);
   writeFileSync(filePath, body);
   return filePath;
-}
-
-async function firstReachableNasrUrl(): Promise<string> {
-  const explicit = process.env.FAA_NASR_URL;
-  if (explicit) {
-    return explicit;
-  }
-
-  const now = new Date();
-  const years = [now.getUTCFullYear() + 1, now.getUTCFullYear(), now.getUTCFullYear() - 1];
-  const candidates: string[] = [];
-  if (process.env.FAA_NASR_AIRAC) {
-    candidates.push(process.env.FAA_NASR_AIRAC);
-  }
-
-  for (const year of years) {
-    const yy = year % 100;
-    for (let cycle = 13; cycle >= 1; cycle -= 1) {
-      candidates.push(`${yy.toString().padStart(2, "0")}${cycle.toString().padStart(2, "0")}`);
-    }
-  }
-
-  const uniqueCodes = [...new Set(candidates)];
-
-  const epoch = Date.UTC(1998, 0, 29);
-  const msPerDay = 24 * 3600 * 1000;
-  const effectiveDateFromAiracCode = (code: string): string => {
-    if (!/^\d{4}$/.test(code)) {
-      throw new Error(`invalid AIRAC code ${code}`);
-    }
-    const yy = Number(code.slice(0, 2));
-    const cycle = Number(code.slice(2, 4));
-    if (cycle < 1 || cycle > 14) {
-      throw new Error(`invalid AIRAC cycle ${code}`);
-    }
-
-    const year = 2000 + yy;
-    const jan1 = Date.UTC(year, 0, 1);
-    const extraDays = ((((jan1 - epoch) / msPerDay) % 28) + 28) % 28;
-    const yearEpoch = jan1 - (extraDays - 28) * msPerDay;
-    const effective = new Date(yearEpoch + (cycle - 1) * 28 * msPerDay);
-    const yyyy = effective.getUTCFullYear();
-    const mm = `${effective.getUTCMonth() + 1}`.padStart(2, "0");
-    const dd = `${effective.getUTCDate()}`.padStart(2, "0");
-    return `${yyyy}-${mm}-${dd}`;
-  };
-
-  for (const code of uniqueCodes) {
-    let date: string;
-    try {
-      date = effectiveDateFromAiracCode(code);
-    } catch {
-      continue;
-    }
-    const url = `https://nfdc.faa.gov/webContent/28DaySub/28DaySubscription_Effective_${date}.zip`;
-    const head = await requestWithRetry(url, { method: "HEAD", redirect: "follow" });
-    if (head.ok) {
-      return url;
-    }
-    if (head.status === 405 || head.status >= 500 || head.status === 429) {
-      const get = await requestWithRetry(url, { redirect: "follow" });
-      if (get.ok) {
-        return url;
-      }
-    }
-  }
-
-  throw new Error("Could not find a reachable NASR subscription URL");
-}
-
-function nasrFilenameFromUrl(url: string): string {
-  const clean = url.replace(/\/$/, "");
-  const idx = clean.lastIndexOf("/");
-  return idx >= 0 ? clean.slice(idx + 1) : clean;
 }
 
 function effectiveDateFromAiracCode(code: string): string {
@@ -209,44 +151,28 @@ function effectiveDateFromAiracCode(code: string): string {
   return `${yyyy}-${mm}-${dd}`;
 }
 
+/** The latest NASR subscription file in AIRAC_DATA/faa_nasr. */
 export async function ensureNasrZipPath(): Promise<string> {
-  const explicit = process.env.FAA_NASR_ZIP;
-  if (explicit && existsSync(explicit) && readFileSync(explicit).length > 0) {
-    return explicit;
-  }
-
+  const nasrDir = airacData("faa_nasr");
   if (existsSync(nasrDir)) {
     const names = readdirSync(nasrDir)
       .filter((name) => name.startsWith("28DaySubscription_Effective_") && name.endsWith(".zip"))
       .sort();
     for (let i = names.length - 1; i >= 0; i -= 1) {
       const candidate = join(nasrDir, names[i]);
-      if (existsSync(candidate) && readFileSync(candidate).length > 0) {
+      if (statSync(candidate).size > 0) {
         return candidate;
       }
     }
   }
-
-  const configuredAirac = process.env.FAA_NASR_AIRAC;
-  if (configuredAirac) {
-    try {
-      const effective = effectiveDateFromAiracCode(configuredAirac);
-      const expected = join(nasrDir, `28DaySubscription_Effective_${effective}.zip`);
-      if (existsSync(expected) && readFileSync(expected).length > 0) {
-        return expected;
-      }
-    } catch {
-      // fall through
-    }
+  if (!downloadAllowed()) {
+    throw new Error(`No NASR file in ${nasrDir} (set AIRAC_TEST_DOWNLOAD=1 to download one)`);
   }
 
   mkdirSync(nasrDir, { recursive: true });
-  const url = await firstReachableNasrUrl();
-  const namedPath = join(nasrDir, nasrFilenameFromUrl(url));
-  if (existsSync(namedPath) && readFileSync(namedPath).length > 0) {
-    return namedPath;
-  }
-  const body = await fetchBytes(url);
+  const name = `28DaySubscription_Effective_${effectiveDateFromAiracCode(NASR_AIRAC)}.zip`;
+  const body = await fetchBytes(`https://nfdc.faa.gov/webContent/28DaySub/${name}`);
+  const namedPath = join(nasrDir, name);
   writeFileSync(namedPath, body);
   return namedPath;
 }
@@ -273,17 +199,6 @@ export async function loadWasmModule(): Promise<any> {
   return wasmModulePromise;
 }
 
-function fromEnvPath(name: string): string | null {
-  const value = process.env[name];
-  if (!value) {
-    return null;
-  }
-  if (value.startsWith("~/")) {
-    return join(homedir(), value.slice(2));
-  }
-  return value;
-}
-
 function firstMatchingFile(dir: string, predicate: (name: string) => boolean): string | null {
   const names = readdirSync(dir);
   for (const name of names) {
@@ -301,9 +216,9 @@ export type EurocontrolInputs = {
 };
 
 export function loadEurocontrolInputs(): EurocontrolInputs | null {
-  const aixmRoot = fromEnvPath("THRUST_AIXM_PATH");
-  const ddrRoot = fromEnvPath("THRUST_DDR_PATH");
-  if (!aixmRoot || !ddrRoot || !existsSync(aixmRoot) || !existsSync(ddrRoot)) {
+  const aixmRoot = airacData(EUROCONTROL_AIXM);
+  const ddrRoot = airacData(EUROCONTROL_DDR);
+  if (!existsSync(aixmRoot) || !existsSync(ddrRoot)) {
     return null;
   }
 
@@ -387,4 +302,32 @@ export function loadEurocontrolInputs(): EurocontrolInputs | null {
     ddrFolder,
     ddrArchive,
   };
+}
+
+/**
+ * The latest export of the SIA (France) in AIRAC_DATA/sia_france
+ * (`export_xml_bd_sia_*.zip`, in it or in a sub-folder), or null.
+ */
+export function findSiaFranceExport(): string | null {
+  if (!process.env.AIRAC_DATA) {
+    return null;
+  }
+  const root = airacData("sia_france");
+  if (!existsSync(root)) {
+    return null;
+  }
+  const isExport = (name: string): boolean => name.startsWith("export_xml_bd_sia_") && name.endsWith(".zip");
+  const found: string[] = [];
+  for (const name of readdirSync(root)) {
+    const path = join(root, name);
+    if (statSync(path).isDirectory()) {
+      found.push(...readdirSync(path).filter(isExport).map((n) => join(path, n)));
+    } else if (isExport(name)) {
+      found.push(path);
+    }
+  }
+  // export_xml_bd_sia_2026-11-26-v03.zip: by date, then version
+  const key = (path: string): string => basename(path);
+  found.sort((a, b) => key(a).localeCompare(key(b)));
+  return found.length > 0 ? found[found.length - 1] : null;
 }

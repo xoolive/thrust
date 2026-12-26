@@ -75,11 +75,44 @@ fn resolve_points(py: Python<'_>, tracks: Bound<'_, PyAny>, source: Bound<'_, Py
     to_python(py, &tracks)
 }
 
+/// Parse the text page of North Atlantic tracks of the FAA
+/// (FAA_NAT_TEXT_URL), the fallback of the JSON feed; `year` dates the
+/// validity periods.
+#[pyfunction]
+fn parse_faa_nat_text(py: Python<'_>, text: &str, year: i32) -> PyResult<Py<PyAny>> {
+    to_python(py, &oceanic::parse_faa_nat_text(text, year))
+}
+
+/// Fetch the current North Atlantic tracks from the FAA with `get` (a
+/// function returning the text of a URL): the JSON feed (FAA_NAT_URL), or
+/// when it fails or has no tracks, the text page (FAA_NAT_TEXT_URL), dated
+/// in `year` (the current year if None). The same fallback as the Rust
+/// `fetch_faa_nat`.
+#[pyfunction]
+#[pyo3(signature = (get, year=None))]
+fn fetch_faa_nat_with(py: Python<'_>, get: Bound<'_, PyAny>, year: Option<i32>) -> PyResult<Py<PyAny>> {
+    use chrono::Datelike;
+    let year = year.unwrap_or_else(|| chrono::Utc::now().year());
+    let tracks = oceanic::fetch_faa_nat_with(
+        |url| {
+            get.call1((url,))
+                .and_then(|text| text.extract::<String>())
+                .map_err(|e| e.to_string().into())
+        },
+        year,
+    )
+    .map_err(|e| pyo3::exceptions::PyOSError::new_err(e.to_string()))?;
+    to_python(py, &tracks)
+}
+
 pub fn init(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     let m = PyModule::new(py, "oceanic")?;
     m.add_function(wrap_pyfunction!(parse_nat, &m)?)?;
     m.add_function(wrap_pyfunction!(parse_faa_nat, &m)?)?;
     m.add_function(wrap_pyfunction!(resolve_points, &m)?)?;
+    m.add_function(wrap_pyfunction!(parse_faa_nat_text, &m)?)?;
+    m.add_function(wrap_pyfunction!(fetch_faa_nat_with, &m)?)?;
     m.add("FAA_NAT_URL", oceanic::FAA_NAT_URL)?;
+    m.add("FAA_NAT_TEXT_URL", oceanic::FAA_NAT_TEXT_URL)?;
     Ok(m)
 }

@@ -3,7 +3,7 @@ use pyo3::{
     prelude::*,
     types::PyDict,
 };
-use thrust::data::eurocontrol::database::{AirwayDatabase, ResolvedPoint, ResolvedRouteSegment};
+use thrust::data::eurocontrol::database::{AirwayDatabase, Endpoint, ResolvedPoint, ResolvedRouteSegment};
 use thrust::data::field15::Field15Parser;
 
 #[pyclass]
@@ -126,20 +126,33 @@ impl AiracDatabase {
     /// in effect at `when`, or the latest one).
     #[new]
     #[pyo3(signature = (path, when=None))]
-    fn new(path: String, when: Option<chrono::DateTime<chrono::Utc>>) -> PyResult<Self> {
+    fn new(path: String, when: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        let when = crate::airac::when_arg(when)?;
         let source = crate::aixm::open_source(std::path::Path::new(&path), when)?;
         let database = AirwayDatabase::from_source(source.as_ref()).map_err(|e| PyOSError::new_err(e.to_string()))?;
         Ok(Self { database })
     }
 
     /// The archives of aiploader in a folder (`<root>/<country>/<date>.tar.zst`),
-    /// in effect at `when` (YYYY-MM-DD, today by default): for each country
-    /// and table, the latest edition in effect having it.
+    /// in effect at `when` (a datetime, a date or a string; now by default):
+    /// for each country and table, the latest edition in effect having it.
     #[staticmethod]
     #[pyo3(signature = (root, when=None))]
-    fn from_aiploader(root: String, when: Option<String>) -> PyResult<Self> {
-        let database = AirwayDatabase::from_aiploader(std::path::Path::new(&root), when.as_deref())
+    fn from_aiploader(root: String, when: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        let when = crate::airac::when_arg(when)?;
+        let database = AirwayDatabase::from_aiploader(std::path::Path::new(&root), when)
             .map_err(|e| PyOSError::new_err(e.to_string()))?;
+        Ok(Self { database })
+    }
+
+    /// An export of the SIA (France): the zip file, or a folder of exports
+    /// (the one in effect at `when`, the latest one by default).
+    #[staticmethod]
+    #[pyo3(signature = (path, when=None))]
+    fn from_sia_france(path: String, when: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        let edition = crate::aixm::sia_france_edition(std::path::Path::new(&path), crate::airac::when_arg(when)?)?;
+        let mut database = AirwayDatabase::default();
+        database.add_edition(&edition);
         Ok(Self { database })
     }
 
@@ -164,14 +177,53 @@ impl AiracDatabase {
 
     /// Resolve a field 15 route into segments. The departure and arrival
     /// airports (ICAO codes, optional) select the SID and STAR procedures
-    /// when the same designator is published for several airports.
-    #[pyo3(signature = (route, origin=None, destination=None))]
-    fn enrich_route(&self, route: String, origin: Option<String>, destination: Option<String>) -> Vec<Segment> {
+    /// when the same designator is published for several airports, and
+    /// their runways (`origin_runway`, `destination_runway`) the variant of
+    /// the procedure published for the runway.
+    #[pyo3(signature = (route, origin=None, destination=None, origin_runway=None, destination_runway=None))]
+    fn enrich_route(
+        &self,
+        route: String,
+        origin: Option<String>,
+        destination: Option<String>,
+        origin_runway: Option<String>,
+        destination_runway: Option<String>,
+    ) -> Vec<Segment> {
         let elements = Field15Parser::parse(&route);
-        let enriched = self
-            .database
-            .enrich_route_with_airports(elements, origin.as_deref(), destination.as_deref());
+        let enriched = self.database.enrich_route_at(
+            elements,
+            Endpoint {
+                airport: origin.as_deref(),
+                runway: origin_runway.as_deref(),
+            },
+            Endpoint {
+                airport: destination.as_deref(),
+                runway: destination_runway.as_deref(),
+            },
+        );
         enriched.into_iter().map(Segment::from).collect()
+    }
+
+    /// The SIDs and STARs of the database (of all the data sets merged) for
+    /// a designator, a kind (`SID`, `STAR`), an airport, a runway and a
+    /// transition, each when given: all of them.
+    #[pyo3(signature = (designator, kind=None, airport=None, runway=None, transition=None))]
+    fn procedures(
+        &self,
+        designator: &str,
+        kind: Option<&str>,
+        airport: Option<&str>,
+        runway: Option<&str>,
+        transition: Option<&str>,
+    ) -> Vec<crate::procedures::ProcedureRecord> {
+        crate::procedures::resolve(
+            &self.database.procedure_records(),
+            designator,
+            kind,
+            airport,
+            runway,
+            transition,
+        )
     }
 }
 

@@ -1,11 +1,22 @@
-use pyo3::{exceptions::PyOSError, prelude::*, types::PyDict};
-use serde_json::Value;
-use std::fs::File;
+use pyo3::{
+    exceptions::{PyOSError, PyValueError},
+    prelude::*,
+    types::PyDict,
+};
 use std::path::PathBuf;
-use thrust::data::core::aixm::dataset::parse_aixm_dataset;
-use thrust::data::eurocontrol::ddr::navpoints::parse_navpoints_path;
-use thrust::data::faa::nasr::parse_field15_data_from_nasr_zip;
+use thrust::data::aiploader::Edition;
+use thrust::data::eurocontrol::ddr::records::DdrFiles;
+use thrust::data::faa::arcgis::{arcgis_navpoints, features_values, read_faa_arcgis_folder};
+use thrust::data::faa::nasr::{nasr_navpoints, parse_field15_data_from_nasr_zip};
+use thrust::data::navaid::{self, PointType};
+use thrust::data::records::edition_records;
 
+/// A navigation point (navaid or fix). For a navaid: its `type` (`VOR`,
+/// `VOR/DME`, `VORTAC`, `TACAN`, `DME`, `NDB`, `ILS/DME`…), `frequency`
+/// (MHz, kHz for an NDB; for a DME or a TACAN, the VHF frequency paired with
+/// its channel), `channel` (`82Y`), `status` and `hours` as published, and
+/// whether it is `in_service`. For a fix, its `type` (`WAYPOINT`,
+/// `REPORTING`, `FIX`…).
 #[pyclass(get_all)]
 #[derive(Debug, Clone)]
 pub struct NavpointRecord {
@@ -20,6 +31,58 @@ pub struct NavpointRecord {
     frequency: Option<f64>,
     region: Option<String>,
     source: String,
+    #[pyo3(name = "type")]
+    type_: Option<String>,
+    channel: Option<String>,
+    status: Option<String>,
+    hours: Option<String>,
+    in_service: Option<bool>,
+}
+
+impl From<navaid::NavpointRecord> for NavpointRecord {
+    fn from(point: navaid::NavpointRecord) -> Self {
+        NavpointRecord {
+            code: point.code,
+            kind: point.kind,
+            latitude: point.latitude,
+            longitude: point.longitude,
+            name: point.name,
+            identifier: Some(point.identifier),
+            point_type: point.point_type,
+            description: point.description,
+            frequency: point.frequency,
+            region: point.region,
+            source: point.source,
+            type_: point.r#type.map(|t| t.to_string()),
+            channel: point.channel,
+            status: point.status,
+            hours: point.hours,
+            in_service: point.in_service,
+        }
+    }
+}
+
+impl From<NavpointRecord> for navaid::NavpointRecord {
+    fn from(point: NavpointRecord) -> Self {
+        navaid::NavpointRecord {
+            code: point.code,
+            identifier: point.identifier.unwrap_or_default(),
+            kind: point.kind,
+            name: point.name,
+            latitude: point.latitude,
+            longitude: point.longitude,
+            description: point.description,
+            frequency: point.frequency,
+            point_type: point.point_type,
+            region: point.region,
+            source: point.source,
+            r#type: point.type_.as_deref().and_then(PointType::parse),
+            channel: point.channel,
+            status: point.status,
+            hours: point.hours,
+            in_service: point.in_service,
+        }
+    }
 }
 
 #[pymethods]
@@ -31,411 +94,303 @@ impl NavpointRecord {
         d.set_item("latitude", self.latitude)?;
         d.set_item("longitude", self.longitude)?;
         d.set_item("source", &self.source)?;
-        if let Some(name) = &self.name {
-            d.set_item("name", name)?;
+        macro_rules! optional {
+            ($($key:literal => $value:expr),+ $(,)?) => {
+                $(if let Some(value) = &$value {
+                    d.set_item($key, value)?;
+                })+
+            };
         }
-        if let Some(identifier) = &self.identifier {
-            d.set_item("identifier", identifier)?;
-        }
-        if let Some(point_type) = &self.point_type {
-            d.set_item("point_type", point_type)?;
-        }
-        if let Some(description) = &self.description {
-            d.set_item("description", description)?;
-        }
-        if let Some(frequency) = self.frequency {
-            d.set_item("frequency", frequency)?;
-        }
-        if let Some(region) = &self.region {
-            d.set_item("region", region)?;
-        }
+        optional!(
+            "name" => self.name,
+            "identifier" => self.identifier,
+            "point_type" => self.point_type,
+            "description" => self.description,
+            "frequency" => self.frequency,
+            "region" => self.region,
+            "type" => self.type_,
+            "channel" => self.channel,
+            "status" => self.status,
+            "hours" => self.hours,
+            "in_service" => self.in_service,
+        );
         Ok(d.into())
+    }
+
+    fn __repr__(&self) -> String {
+        let mut text = format!("NavpointRecord({:?}, kind={:?}", self.code, self.kind);
+        if let Some(t) = &self.type_ {
+            text.push_str(&format!(", type={t:?}"));
+        }
+        if let Some(f) = self.frequency {
+            text.push_str(&format!(", frequency={f}"));
+        }
+        if let Some(c) = &self.channel {
+            text.push_str(&format!(", channel={c:?}"));
+        }
+        text.push_str(&format!(", source={:?})", self.source));
+        text
     }
 }
 
+fn records(points: Vec<navaid::NavpointRecord>) -> Vec<NavpointRecord> {
+    points.into_iter().map(Into::into).collect()
+}
+
+fn filter_points(points: &[NavpointRecord], code: Option<&str>, kind: Option<&str>) -> Vec<NavpointRecord> {
+    let upper = code.map(str::to_uppercase);
+    points
+        .iter()
+        .filter(|record| upper.as_ref().is_none_or(|u| record.code == *u))
+        .filter(|record| kind.is_none_or(|k| record.kind == k))
+        .cloned()
+        .collect()
+}
+
+macro_rules! lookup_methods {
+    ($name:ident, { $($constructor:tt)* }) => {
+        #[pymethods]
+        impl $name {
+            $($constructor)*
+
+            /// The points of this code (and kind: `fix` or `navaid`).
+            #[pyo3(signature = (code, kind=None))]
+            fn resolve_point(&self, code: String, kind: Option<String>) -> Vec<NavpointRecord> {
+                filter_points(&self.points, Some(&code), kind.as_deref())
+            }
+
+            /// The points (of a kind: `fix` or `navaid`).
+            #[pyo3(signature = (kind=None))]
+            fn list_points(&self, kind: Option<String>) -> Vec<NavpointRecord> {
+                filter_points(&self.points, None, kind.as_deref())
+            }
+        }
+    };
+}
+
+fn os_error(e: impl std::fmt::Display) -> PyErr {
+    PyOSError::new_err(e.to_string())
+}
+
+/// The designated points and navaids of AIXM 5.1 data (EUROCONTROL, the
+/// AIP data set of China: with the frequencies and channels of the VOR,
+/// DME, NDB equipment).
 #[pyclass]
 pub struct AixmNavpointsSource {
     points: Vec<NavpointRecord>,
 }
 
-#[pymethods]
-impl AixmNavpointsSource {
+lookup_methods!(AixmNavpointsSource, {
     #[new]
     #[pyo3(signature = (path, when=None))]
-    fn new(path: PathBuf, when: Option<chrono::DateTime<chrono::Utc>>) -> PyResult<Self> {
+    fn new(path: PathBuf, when: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        let when = crate::airac::when_arg(when)?;
         let source = crate::aixm::open_source(&path, when)?;
-        let points = parse_aixm_dataset(source.as_ref())
-            .map_err(|e| PyOSError::new_err(e.to_string()))?
-            .navaids
-            .into_iter()
-            .map(|point| NavpointRecord {
-                code: point.code,
-                kind: point.kind,
-                latitude: point.latitude,
-                longitude: point.longitude,
-                name: point.name,
-                identifier: Some(point.identifier),
-                point_type: point.point_type,
-                description: point.description,
-                frequency: point.frequency,
-                region: point.region,
-                source: point.source,
-            })
-            .collect();
-
-        Ok(Self { points })
+        let dataset = thrust::data::core::aixm51::dataset::parse_aixm_dataset(source.as_ref()).map_err(os_error)?;
+        Ok(Self {
+            points: records(dataset.navaids),
+        })
     }
+});
 
-    fn resolve_point(&self, code: String, kind: Option<String>) -> Vec<NavpointRecord> {
-        let upper = code.to_uppercase();
-        self.points
-            .iter()
-            .filter(|record| record.code == upper)
-            .filter(|record| match &kind {
-                Some(filter) => record.kind == filter.as_str(),
-                None => true,
-            })
-            .cloned()
-            .collect()
-    }
-
-    fn list_points(&self, kind: Option<String>) -> Vec<NavpointRecord> {
-        self.points
-            .iter()
-            .filter(|record| match &kind {
-                Some(filter) => record.kind == filter.as_str(),
-                None => true,
-            })
-            .cloned()
-            .collect()
-    }
-}
-
+/// The fixes and navaids of a NASR subscription file (with the type,
+/// frequency, channel, status and hours of the navaids).
 #[pyclass]
 pub struct NasrNavpointsSource {
     points: Vec<NavpointRecord>,
 }
 
-#[pymethods]
-impl NasrNavpointsSource {
+lookup_methods!(NasrNavpointsSource, {
     #[new]
     fn new(path: PathBuf) -> PyResult<Self> {
-        let data = parse_field15_data_from_nasr_zip(path).map_err(|e| PyOSError::new_err(e.to_string()))?;
-
-        let points = data
-            .points
-            .into_iter()
-            .filter_map(|point| {
-                let kind = match point.kind.as_str() {
-                    "FIX" => Some("fix".to_string()),
-                    "NAVAID" => Some("navaid".to_string()),
-                    _ => None,
-                }?;
-
-                let code = point
-                    .identifier
-                    .split(':')
-                    .next()
-                    .unwrap_or(point.identifier.as_str())
-                    .to_uppercase();
-
-                Some(NavpointRecord {
-                    code,
-                    kind,
-                    latitude: point.latitude,
-                    longitude: point.longitude,
-                    name: point.name,
-                    identifier: Some(point.identifier),
-                    point_type: point.point_type.or(Some(point.kind)),
-                    description: point.description,
-                    frequency: point.frequency,
-                    region: point.region,
-                    source: "faa_nasr".to_string(),
-                })
-            })
-            .collect();
-
-        Ok(Self { points })
+        let data = parse_field15_data_from_nasr_zip(path).map_err(os_error)?;
+        Ok(Self {
+            points: records(nasr_navpoints(&data.points)),
+        })
     }
+});
 
-    fn resolve_point(&self, code: String, kind: Option<String>) -> Vec<NavpointRecord> {
-        let upper = code.to_uppercase();
-        self.points
-            .iter()
-            .filter(|record| record.code == upper)
-            .filter(|record| match &kind {
-                Some(filter) => record.kind == filter.as_str(),
-                None => true,
-            })
-            .cloned()
-            .collect()
-    }
-
-    fn list_points(&self, kind: Option<String>) -> Vec<NavpointRecord> {
-        self.points
-            .iter()
-            .filter(|record| match &kind {
-                Some(filter) => record.kind == filter.as_str(),
-                None => true,
-            })
-            .cloned()
-            .collect()
-    }
-}
-
-fn value_to_f64(v: Option<&Value>) -> Option<f64> {
-    v.and_then(|x| x.as_f64().or_else(|| x.as_i64().map(|n| n as f64)))
-}
-
-fn value_to_string(v: Option<&Value>) -> Option<String> {
-    v.and_then(|x| x.as_str().map(|s| s.to_string()))
-}
-
-fn read_features(path: &std::path::Path) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
-    let file = File::open(path)?;
-    let payload: Value = serde_json::from_reader(file)?;
-    Ok(payload
-        .get("features")
-        .and_then(|x| x.as_array())
-        .cloned()
-        .unwrap_or_default())
-}
-
+/// The fixes and navaids of the FAA open data (a folder of the files of
+/// `thrust.faa.download_faa_arcgis`): a navaid is the components of a
+/// navigation system (VOR and TACAN: a VORTAC).
 #[pyclass]
 pub struct FaaArcgisNavpointsSource {
     points: Vec<NavpointRecord>,
 }
 
-#[pymethods]
-impl FaaArcgisNavpointsSource {
+lookup_methods!(FaaArcgisNavpointsSource, {
     #[new]
     fn new(path: PathBuf) -> PyResult<Self> {
-        let root = path.as_path();
-
-        let mut points = Vec::new();
-
-        let designated =
-            read_features(&root.join("faa_designated_points.json")).map_err(|e| PyOSError::new_err(e.to_string()))?;
-        for feature in designated {
-            let props = feature.get("properties").unwrap_or(&Value::Null);
-            let code = value_to_string(props.get("IDENT")).unwrap_or_default().to_uppercase();
-            if code.is_empty() {
-                continue;
-            }
-            let lat = value_to_f64(props.get("LATITUDE")).unwrap_or(0.0);
-            let lon = value_to_f64(props.get("LONGITUDE")).unwrap_or(0.0);
-            points.push(NavpointRecord {
-                code: code.clone(),
-                kind: "fix".to_string(),
-                latitude: lat,
-                longitude: lon,
-                name: Some(code),
-                identifier: value_to_string(props.get("IDENT")),
-                point_type: value_to_string(props.get("TYPE_CODE")),
-                description: value_to_string(props.get("REMARKS")),
-                frequency: None,
-                region: value_to_string(props.get("US_AREA")).or_else(|| value_to_string(props.get("STATE"))),
-                source: "faa_arcgis".to_string(),
-            });
-        }
-
-        let navaid =
-            read_features(&root.join("faa_navaid_components.json")).map_err(|e| PyOSError::new_err(e.to_string()))?;
-        for feature in navaid {
-            let props = feature.get("properties").unwrap_or(&Value::Null);
-            let code = value_to_string(props.get("IDENT")).unwrap_or_default().to_uppercase();
-            if code.is_empty() {
-                continue;
-            }
-            let lat = value_to_f64(props.get("LATITUDE")).unwrap_or(0.0);
-            let lon = value_to_f64(props.get("LONGITUDE")).unwrap_or(0.0);
-            points.push(NavpointRecord {
-                code,
-                kind: "navaid".to_string(),
-                latitude: lat,
-                longitude: lon,
-                name: value_to_string(props.get("NAME")),
-                identifier: value_to_string(props.get("IDENT")),
-                point_type: value_to_string(props.get("NAV_TYPE")).or_else(|| value_to_string(props.get("TYPE_CODE"))),
-                description: value_to_string(props.get("NAME")),
-                frequency: value_to_f64(props.get("FREQUENCY")),
-                region: value_to_string(props.get("US_AREA")),
-                source: "faa_arcgis".to_string(),
-            });
-        }
-
-        Ok(Self { points })
+        let data = read_faa_arcgis_folder(&path).map_err(os_error)?;
+        let mut features = features_values(&data.designated_points);
+        features.extend(features_values(&data.navaid_components));
+        Ok(Self {
+            points: records(arcgis_navpoints(&features)),
+        })
     }
+});
 
-    fn resolve_point(&self, code: String, kind: Option<String>) -> Vec<NavpointRecord> {
-        let upper = code.to_uppercase();
-        self.points
-            .iter()
-            .filter(|record| record.code == upper)
-            .filter(|record| match &kind {
-                Some(filter) => record.kind == filter.as_str(),
-                None => true,
-            })
-            .cloned()
-            .collect()
-    }
-
-    fn list_points(&self, kind: Option<String>) -> Vec<NavpointRecord> {
-        self.points
-            .iter()
-            .filter(|record| match &kind {
-                Some(filter) => record.kind == filter.as_str(),
-                None => true,
-            })
-            .cloned()
-            .collect()
-    }
-}
-
+/// The points of a DDR data set (a folder or a zip archive): `NA` navaids
+/// (of no known type), `WP` waypoints and `DB` fixes.
 #[pyclass]
 pub struct DdrNavpointsSource {
     points: Vec<NavpointRecord>,
 }
 
-#[pymethods]
-impl DdrNavpointsSource {
+lookup_methods!(DdrNavpointsSource, {
     #[new]
     fn new(path: PathBuf) -> PyResult<Self> {
-        let parsed = parse_navpoints_path(path).map_err(|e| PyOSError::new_err(e.to_string()))?;
-        let points = parsed
-            .into_iter()
-            .map(|point| {
-                let kind = {
-                    let t = point.point_type.to_uppercase();
-                    if t.contains("FIX") || t == "WPT" {
-                        "fix".to_string()
-                    } else {
-                        "navaid".to_string()
-                    }
-                };
-                NavpointRecord {
-                    code: point.name.to_uppercase(),
-                    kind,
-                    latitude: point.latitude,
-                    longitude: point.longitude,
-                    name: Some(point.name.clone()),
-                    identifier: Some(point.name),
-                    point_type: Some(point.point_type),
-                    description: point.description,
-                    frequency: None,
-                    region: None,
-                    source: "eurocontrol_ddr".to_string(),
-                }
-            })
-            .collect();
-
-        Ok(Self { points })
+        let files = DdrFiles::from_path(&path).map_err(os_error)?;
+        Ok(Self {
+            points: records(files.navpoints().map_err(os_error)?),
+        })
     }
+});
 
-    fn resolve_point(&self, code: String, kind: Option<String>) -> Vec<NavpointRecord> {
-        let upper = code.to_uppercase();
-        self.points
-            .iter()
-            .filter(|record| record.code == upper)
-            .filter(|record| match &kind {
-                Some(filter) => record.kind == filter.as_str(),
-                None => true,
-            })
-            .cloned()
-            .collect()
-    }
-
-    fn list_points(&self, kind: Option<String>) -> Vec<NavpointRecord> {
-        self.points
-            .iter()
-            .filter(|record| match &kind {
-                Some(filter) => record.kind == filter.as_str(),
-                None => true,
-            })
-            .cloned()
-            .collect()
-    }
+/// The fixes and navaids of editions of aiploader (or of an export of the
+/// SIA), once each.
+fn edition_points(editions: &[&Edition], source: &str) -> Vec<NavpointRecord> {
+    records(edition_records(editions, source).navaids)
 }
 
 /// The fixes and navaids of the archives of aiploader in a folder
-/// (`<root>/<country>/<date>.tar.zst`), in effect at a date (YYYY-MM-DD,
-/// today if `None`): the waypoints are fixes, the others navaids (their
-/// `point_type`: VOR/DME, NDB, TACAN…).
+/// (`<root>/<country>/<date>.tar.zst`), in effect at `when` (a datetime, a
+/// date or a string; now if None): the navaids with their type,
+/// frequency, channel and hours.
 #[pyclass]
 pub struct AiploaderNavpointsSource {
     points: Vec<NavpointRecord>,
 }
 
-#[pymethods]
-impl AiploaderNavpointsSource {
+lookup_methods!(AiploaderNavpointsSource, {
     #[new]
     #[pyo3(signature = (root, when=None, country=None))]
-    fn new(root: PathBuf, when: Option<String>, country: Option<String>) -> PyResult<Self> {
-        let editions = thrust::data::aiploader::at_country(&root, when.as_deref(), country.as_deref())
-            .map_err(|e| PyOSError::new_err(e.to_string()))?;
-        let mut points: Vec<NavpointRecord> = Vec::new();
-        // the points of the editions of a country (one for its routes,
-        // another for its airports) and of neighbours (Malaysia and
-        // Singapore) are the same where they have the same identifier, kind
-        // and position
-        let mut seen = std::collections::HashSet::new();
-        for edition in editions {
-            for point in edition.points {
-                let kind = match point.kind.as_str() {
-                    "airport" => continue,
-                    "waypoint" => "fix",
-                    _ => "navaid",
-                };
-                let key = (
-                    point.ident.to_uppercase(),
-                    point.kind.clone(),
-                    (point.latitude * 1e4).round() as i64,
-                    (point.longitude * 1e4).round() as i64,
-                );
-                if !seen.insert(key) {
-                    continue;
-                }
-                points.push(NavpointRecord {
-                    code: point.ident.to_uppercase(),
-                    kind: kind.to_string(),
-                    latitude: point.latitude,
-                    longitude: point.longitude,
-                    name: point.name,
-                    identifier: Some(point.id),
-                    point_type: Some(point.kind),
-                    description: None,
-                    frequency: None,
-                    region: Some(edition.manifest.country.clone()),
-                    source: "aiploader".to_string(),
-                });
-            }
+    fn new(root: PathBuf, when: Option<&Bound<'_, PyAny>>, country: Option<String>) -> PyResult<Self> {
+        let when = crate::airac::when_arg(when)?;
+        let editions = thrust::data::aiploader::at_country(&root, when, country.as_deref()).map_err(os_error)?;
+        let editions: Vec<&Edition> = editions.iter().collect();
+        Ok(Self {
+            points: edition_points(&editions, "aiploader"),
+        })
+    }
+});
+
+/// The designated points and navaids of an export of the SIA (France):
+/// `path` is the zip file, or a folder of exports (the one in effect at
+/// `when`, the latest one if None); the navaids with their frequency,
+/// channel and hours.
+#[pyclass]
+pub struct SiaFranceNavpointsSource {
+    points: Vec<NavpointRecord>,
+}
+
+lookup_methods!(SiaFranceNavpointsSource, {
+    #[new]
+    #[pyo3(signature = (path, when=None))]
+    fn new(path: PathBuf, when: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        let edition = crate::aixm::sia_france_edition(&path, crate::airac::when_arg(when)?)?;
+        Ok(Self {
+            points: edition_points(&[&edition], thrust::data::sia_france::LABEL),
+        })
+    }
+});
+
+/// A point as a NavpointRecord, or a mapping (a payload: `code`, `source`,
+/// `latitude`, `longitude`, `type` or `point_type`, `frequency`, `channel`,
+/// `status`…).
+fn navpoint_of(value: &Bound<'_, PyAny>) -> PyResult<navaid::NavpointRecord> {
+    if let Ok(record) = value.cast::<NavpointRecord>() {
+        return Ok(record.borrow().clone().into());
+    }
+    let get = |key: &str| -> PyResult<Option<Bound<'_, PyAny>>> {
+        match value.get_item(key) {
+            Ok(item) if !item.is_none() => Ok(Some(item)),
+            Ok(_) => Ok(None),
+            Err(e) if e.is_instance_of::<pyo3::exceptions::PyKeyError>(value.py()) => Ok(None),
+            Err(e) => Err(e),
         }
-        Ok(Self { points })
-    }
+    };
+    let text =
+        |key: &str| -> PyResult<Option<String>> { get(key)?.map(|v| v.str().map(|s| s.to_string())).transpose() };
+    let number = |key: &str| -> PyResult<Option<f64>> { get(key)?.map(|v| v.extract::<f64>()).transpose() };
+    let r#type = text("type")?.or(text("point_type")?);
+    Ok(navaid::NavpointRecord {
+        code: text("code")?.or(text("name")?).unwrap_or_default().to_uppercase(),
+        identifier: text("identifier")?.unwrap_or_default(),
+        kind: text("kind")?.unwrap_or_default(),
+        name: text("name")?,
+        latitude: number("latitude")?.ok_or_else(|| PyValueError::new_err("no latitude"))?,
+        longitude: number("longitude")?.ok_or_else(|| PyValueError::new_err("no longitude"))?,
+        description: text("description")?,
+        frequency: number("frequency")?,
+        point_type: text("point_type")?,
+        region: text("region")?,
+        source: text("source")?.unwrap_or_default(),
+        r#type: r#type.as_deref().and_then(PointType::parse),
+        channel: text("channel")?,
+        status: text("status")?,
+        hours: text("hours")?,
+        in_service: get("in_service")?.map(|v| v.extract::<bool>()).transpose()?,
+    })
+}
 
-    fn resolve_point(&self, code: String, kind: Option<String>) -> Vec<NavpointRecord> {
-        let upper = code.to_uppercase();
-        self.points
-            .iter()
-            .filter(|record| record.code == upper)
-            .filter(|record| match &kind {
-                Some(filter) => record.kind == filter.as_str(),
-                None => true,
-            })
-            .cloned()
-            .collect()
+/// A point (the best candidate, from an official source: a
+/// NavpointRecord or a payload dictionary) completed with the other
+/// points of the same code within `within_km` from other sources, the
+/// best first, as a dictionary (the keys of a payload are kept):
+///
+/// - the official source wins on the type, the status and the channel:
+///   other official sources fill what it lacks;
+/// - an open source (`xplane`) only fills the frequency, and only when the
+///   point has neither frequency nor channel; it never changes the type (a
+///   DME stays a DME, not a VOR-DME).
+///
+/// The frequency of a DME or a TACAN is the VHF frequency paired with its
+/// channel (`82Y`: 113.55 MHz).
+#[pyfunction]
+#[pyo3(signature = (candidate, others, within_km=1.0))]
+fn completed<'py>(
+    py: Python<'py>,
+    candidate: &Bound<'py, PyAny>,
+    others: &Bound<'py, PyAny>,
+    within_km: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let point = navpoint_of(candidate)?;
+    let others = others
+        .try_iter()?
+        .map(|other| navpoint_of(&other?))
+        .collect::<PyResult<Vec<_>>>()?;
+    let result: NavpointRecord = navaid::completed(&point, &others, within_km).into();
+    let out = match candidate.cast::<PyDict>() {
+        Ok(d) => d.copy()?,
+        Err(_) => PyDict::new(py),
+    };
+    let fields = result.to_dict(py)?;
+    let fields = fields.bind(py).cast::<PyDict>()?;
+    for (key, value) in fields.iter() {
+        // the fields of the payload, completed (a payload with `type`
+        // keeps its own spelling of the type)
+        let k: String = key.extract()?;
+        let present = out.get_item(&key)?.is_some_and(|v| !v.is_none());
+        if !present || k == "frequency" || k == "channel" || k == "in_service" {
+            out.set_item(key, value)?;
+        }
     }
+    Ok(out)
+}
 
-    fn list_points(&self, kind: Option<String>) -> Vec<NavpointRecord> {
-        self.points
-            .iter()
-            .filter(|record| match &kind {
-                Some(filter) => record.kind == filter.as_str(),
-                None => true,
-            })
-            .cloned()
-            .collect()
-    }
+/// The VHF frequency (MHz) paired with a DME or TACAN channel (`82Y` →
+/// 113.55), after the table of ICAO Annex 10; None for another text.
+#[pyfunction]
+fn channel_frequency(channel: &str) -> Option<f64> {
+    navaid::channel_frequency(channel)
+}
+
+/// The DME or TACAN channel paired with a VHF frequency in MHz (113.55 →
+/// `82Y`); None for a frequency not in the table.
+#[pyfunction]
+fn frequency_channel(frequency: f64) -> Option<String> {
+    navaid::frequency_channel(frequency)
 }
 
 pub fn init(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
@@ -446,5 +401,9 @@ pub fn init(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     m.add_class::<FaaArcgisNavpointsSource>()?;
     m.add_class::<DdrNavpointsSource>()?;
     m.add_class::<AiploaderNavpointsSource>()?;
+    m.add_class::<SiaFranceNavpointsSource>()?;
+    m.add_function(wrap_pyfunction!(completed, &m)?)?;
+    m.add_function(wrap_pyfunction!(channel_frequency, &m)?)?;
+    m.add_function(wrap_pyfunction!(frequency_channel, &m)?)?;
     Ok(m)
 }

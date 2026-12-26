@@ -10,7 +10,7 @@ use super::{find_node, read_text, xml_reader, AixmSource};
 /// The feature types needed to build a data set.
 pub const AIXM_REQUIRED_FEATURES: [&str; 5] = ["AirportHeliport", "Navaid", "DesignatedPoint", "Route", "RouteSegment"];
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AirportRecord {
     pub code: String,
     pub iata: Option<String>,
@@ -22,22 +22,9 @@ pub struct AirportRecord {
     pub source: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct NavpointRecord {
-    pub code: String,
-    pub identifier: String,
-    pub kind: String,
-    pub name: Option<String>,
-    pub latitude: f64,
-    pub longitude: f64,
-    pub description: Option<String>,
-    pub frequency: Option<f64>,
-    pub point_type: Option<String>,
-    pub region: Option<String>,
-    pub source: String,
-}
+pub use crate::data::navaid::NavpointRecord;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AirwayPointRecord {
     pub code: String,
     pub raw_code: String,
@@ -46,7 +33,7 @@ pub struct AirwayPointRecord {
     pub longitude: f64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AirwayRecord {
     pub name: String,
     pub source: String,
@@ -54,7 +41,7 @@ pub struct AirwayRecord {
     pub points: Vec<AirwayPointRecord>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AixmDataset {
     pub airports: Vec<AirportRecord>,
     pub navaids: Vec<NavpointRecord>,
@@ -207,19 +194,20 @@ fn parse_aixm_designated_points(source: &dyn AixmSource) -> Result<NavpointsWith
 
             if !designator.is_empty() {
                 let code = designator.to_uppercase();
-                out.push(NavpointRecord {
-                    code: code.clone(),
-                    identifier: code.clone(),
-                    kind: "fix".to_string(),
-                    name,
-                    latitude,
-                    longitude,
-                    description: None,
-                    frequency: None,
-                    point_type,
-                    region: None,
-                    source: source.label().to_string(),
-                });
+                out.push(
+                    NavpointRecord {
+                        code: code.clone(),
+                        identifier: code.clone(),
+                        kind: "fix".to_string(),
+                        name,
+                        latitude,
+                        longitude,
+                        point_type,
+                        source: source.label().to_string(),
+                        ..Default::default()
+                    }
+                    .normalized(),
+                );
                 if !identifier.is_empty() {
                     by_id.insert(
                         identifier,
@@ -239,7 +227,73 @@ fn parse_aixm_designated_points(source: &dyn AixmSource) -> Result<NavpointsWith
     Ok((out, by_id))
 }
 
+/// The radio fields of a navaid equipment (VOR, DME, NDB, TACAN,
+/// Localizer features of AIXM 5.1): its frequency (MHz, kHz for an NDB)
+/// and channel.
+#[derive(Debug, Default, Clone)]
+struct Equipment {
+    frequency: Option<f64>,
+    channel: Option<String>,
+}
+
+/// The equipment features of a source, by identifier (none when the source
+/// has none: EUROCONTROL publishes the navaids only).
+fn parse_aixm_equipment(source: &dyn AixmSource) -> Result<HashMap<String, Equipment>, ThrustError> {
+    let mut out = HashMap::new();
+    for feature in ["VOR", "DME", "NDB", "TACAN", "Localizer"] {
+        if !source.has(feature) {
+            continue;
+        }
+        let tag = format!("aixm:{feature}");
+        source.read(feature, &mut |document| {
+            let mut reader = xml_reader(document);
+            while find_node(&mut reader, vec![QName(tag.as_str())], None).is_ok() {
+                let mut identifier = String::new();
+                let mut equipment = Equipment::default();
+                let mut ghost = None;
+                while let Ok(node) = find_node(
+                    &mut reader,
+                    vec![
+                        QName("gml:identifier"),
+                        QName("aixm:frequency"),
+                        QName("aixm:ghostFrequency"),
+                        QName("aixm:channel"),
+                    ],
+                    Some(QName(tag.as_str())),
+                ) {
+                    let uom = node.attributes.get("uom").cloned();
+                    let text = read_text(&mut reader, node.name)?;
+                    let value = || -> Option<f64> {
+                        let value: f64 = text.trim().parse().ok()?;
+                        let ndb = feature == "NDB";
+                        Some(match uom.as_deref().map(str::to_uppercase).as_deref() {
+                            Some("KHZ") if !ndb => value / 1000.,
+                            Some("MHZ") if ndb => value * 1000.,
+                            _ => value,
+                        })
+                        .filter(|v| *v > 0.)
+                    };
+                    match node.name {
+                        QName("gml:identifier") => identifier = text.trim().to_string(),
+                        QName("aixm:frequency") => equipment.frequency = value(),
+                        QName("aixm:ghostFrequency") => ghost = value(),
+                        QName("aixm:channel") => equipment.channel = crate::data::navaid::parse_channel(&text),
+                        _ => {}
+                    }
+                }
+                equipment.frequency = equipment.frequency.or(ghost);
+                if !identifier.is_empty() {
+                    out.insert(identifier, equipment);
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(out)
+}
+
 fn parse_aixm_navaids(source: &dyn AixmSource) -> Result<NavpointsWithRefIndex, ThrustError> {
+    let equipment = parse_aixm_equipment(source)?;
     let mut out = Vec::new();
     let mut by_id: HashMap<String, AirwayPointRecord> = HashMap::new();
     source.read("Navaid", &mut |document| {
@@ -251,6 +305,9 @@ fn parse_aixm_navaids(source: &dyn AixmSource) -> Result<NavpointsWithRefIndex, 
             let mut point_type = None;
             let mut latitude = 0.0_f64;
             let mut longitude = 0.0_f64;
+            let mut components: Vec<String> = Vec::new();
+            let mut status = None;
+            let mut hours = None;
             while let Ok(node) = find_node(
                 &mut reader,
                 vec![
@@ -259,6 +316,8 @@ fn parse_aixm_navaids(source: &dyn AixmSource) -> Result<NavpointsWithRefIndex, 
                     QName("aixm:type"),
                     QName("aixm:name"),
                     QName("aixm:ElevatedPoint"),
+                    QName("aixm:theNavaidEquipment"),
+                    QName("aixm:NavaidOperationalStatus"),
                 ],
                 Some(QName("aixm:Navaid")),
             ) {
@@ -267,6 +326,26 @@ fn parse_aixm_navaids(source: &dyn AixmSource) -> Result<NavpointsWithRefIndex, 
                     QName("aixm:designator") => designator = Some(read_text(&mut reader, node.name)?),
                     QName("aixm:type") => point_type = Some(read_text(&mut reader, node.name)?),
                     QName("aixm:name") => description = Some(read_text(&mut reader, node.name)?),
+                    QName("aixm:theNavaidEquipment") => {
+                        if let Some(href) = node.attributes.get("xlink:href") {
+                            let id = href.rsplit(':').next().unwrap_or(href).trim_start_matches('#');
+                            components.push(id.to_string());
+                        }
+                    }
+                    QName("aixm:NavaidOperationalStatus") => {
+                        while let Ok(inner) = find_node(
+                            &mut reader,
+                            vec![QName("aixm:operationalStatus"), QName("aixm:note")],
+                            Some(node.name),
+                        ) {
+                            let text = read_text(&mut reader, inner.name)?.trim().to_string();
+                            match inner.name {
+                                QName("aixm:operationalStatus") if !text.is_empty() => status = Some(text),
+                                QName("aixm:note") if !text.is_empty() => hours = Some(text),
+                                _ => {}
+                            }
+                        }
+                    }
                     QName("aixm:ElevatedPoint") => {
                         while let Ok(pos) = find_node(&mut reader, vec![QName("gml:pos")], Some(node.name)) {
                             let coords: Vec<f64> = read_text(&mut reader, pos.name)?
@@ -285,19 +364,32 @@ fn parse_aixm_navaids(source: &dyn AixmSource) -> Result<NavpointsWithRefIndex, 
 
             if let Some(code) = designator {
                 let upper = code.to_uppercase();
-                out.push(NavpointRecord {
-                    code: upper.clone(),
-                    identifier: upper.clone(),
-                    kind: "navaid".to_string(),
-                    name: Some(code),
-                    latitude,
-                    longitude,
-                    description,
-                    frequency: None,
-                    point_type,
-                    region: None,
-                    source: source.label().to_string(),
-                });
+                let parts: Vec<&Equipment> = components.iter().filter_map(|id| equipment.get(id)).collect();
+                out.push(
+                    NavpointRecord {
+                        code: upper.clone(),
+                        identifier: upper.clone(),
+                        kind: "navaid".to_string(),
+                        name: Some(code),
+                        latitude,
+                        longitude,
+                        description,
+                        // the frequency of the VOR, NDB or localizer, else
+                        // the ghost frequency of the DME
+                        frequency: parts
+                            .iter()
+                            .filter(|p| p.channel.is_none())
+                            .chain(parts.iter())
+                            .find_map(|p| p.frequency),
+                        channel: parts.iter().find_map(|p| p.channel.clone()),
+                        point_type,
+                        status,
+                        hours,
+                        source: source.label().to_string(),
+                        ..Default::default()
+                    }
+                    .normalized(),
+                );
                 if !identifier.is_empty() {
                     by_id.insert(
                         identifier,

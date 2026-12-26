@@ -4,7 +4,9 @@ mod faa_arcgis;
 mod field15;
 mod models;
 mod nasr;
+mod navaid;
 mod oceanic;
+mod procedures;
 mod utils;
 
 use wasm_bindgen::prelude::*;
@@ -17,7 +19,8 @@ pub use eurocontrol::EurocontrolResolver;
 pub use faa_arcgis::FaaArcgisResolver;
 pub use field15::parse_field15;
 pub use nasr::NasrResolver;
-pub use oceanic::{parse_faa_nat, parse_nat};
+pub use navaid::{channel_frequency, complete_navpoint, frequency_channel};
+pub use oceanic::{parse_faa_nat, parse_faa_nat_text, parse_nat};
 use utils::set_panic_hook;
 
 #[wasm_bindgen]
@@ -42,8 +45,8 @@ mod typescript_tests {
     use super::field15::{ResolvedPoint, RouteSegment};
     use super::models::{
         AirportRecord, AirspaceCompositeRecord, AirspaceLayerRecord, AirwayPointRecord, AirwayRecord, NavpointRecord,
-        ProcedureRecord,
     };
+    use super::procedures::{Constraint, ProcedureLeg, ProcedureRecord};
     use thrust::data::field15::{Altitude, Connector, Field15Element, Modifier, Point, Speed};
     use thrust::data::oceanic::{OceanicTrack, TrackPoint};
     use ts_rs::{Config, TS};
@@ -83,6 +86,8 @@ mod typescript_tests {
             NavpointRecord,
             AirwayPointRecord,
             AirwayRecord,
+            Constraint,
+            ProcedureLeg,
             ProcedureRecord,
             AirspaceLayerRecord,
             AirspaceCompositeRecord,

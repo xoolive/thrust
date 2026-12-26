@@ -12,7 +12,8 @@ use geodesy::prelude::*;
 use once_cell::sync::Lazy;
 use serde::Serialize;
 
-use crate::data::core::aixm::{
+use crate::data::core::aixm51::terminal_leg::LegAttributes;
+use crate::data::core::aixm51::{
     airport_heliport::AirportHeliport,
     arrival_leg::ArrivalLeg,
     departure_leg::DepartureLeg,
@@ -27,6 +28,10 @@ use crate::data::core::aixm::{
 };
 use crate::data::field15::{Altitude, Speed};
 use crate::data::field15::{Connector, Field15Element, Modifier, Point};
+use crate::data::procedures::{
+    fill_database_designators, join_legs, resolve_procedures, select_procedures, Constraint, ProcedureLeg,
+    ProcedureQuery, ProcedureRecord, SID, STAR,
+};
 use crate::error::ThrustError;
 
 /// A compiled EUROCONTROL navigational database for querying routes and procedures.
@@ -54,10 +59,63 @@ pub struct AirwayDatabase {
     pub(crate) designated_points: HashMap<String, DesignatedPoint>,
     pub(crate) route_segments: HashMap<String, RouteSegment>,
     pub(crate) routes: HashMap<String, Route>,
-    arrival_legs: HashMap<String, ArrivalLeg>,
-    departure_legs: HashMap<String, DepartureLeg>,
-    standard_instrument_arrivals: HashMap<String, StandardInstrumentArrival>,
-    standard_instrument_departures: HashMap<String, StandardInstrumentDeparture>,
+    /// The SIDs and STARs, in the order they were added
+    procedures: Vec<DbProcedure>,
+}
+
+/// A procedure of the database: its record (with the names and positions
+/// of its points), the id of its airport, and the point of each leg.
+#[derive(Debug, Clone)]
+struct DbProcedure {
+    record: ProcedureRecord,
+    airport: Option<String>,
+    fixes: Vec<Option<PointReference>>,
+}
+
+/// The airport, start point, end point and attributes of the legs of an
+/// AIXM procedure.
+type AixmLegs = Vec<(PointReference, PointReference, LegAttributes)>;
+
+/// The points of the legs of an AIXM procedure, in the order of flight, from
+/// legs in any order (they form a graph): each point with the attributes of
+/// the leg ending there (none for the first point). The walks start from
+/// the points no leg ends at (the airport of a SID, the first point of a
+/// STAR); a procedure with branches is walked one branch after the other.
+fn order_aixm_legs(legs: AixmLegs) -> Vec<(PointReference, Option<LegAttributes>)> {
+    let mut outgoing: HashMap<PointReference, Vec<usize>> = HashMap::new();
+    let mut incoming: HashMap<PointReference, usize> = HashMap::new();
+    for (i, (start, end, _)) in legs.iter().enumerate() {
+        outgoing.entry(start.clone()).or_default().push(i);
+        *incoming.entry(end.clone()).or_default() += 1;
+    }
+    let mut starts: Vec<&PointReference> = outgoing.keys().filter(|p| !incoming.contains_key(*p)).collect();
+    starts.sort_by_key(|p| (!p.is_airport_heliport(), p.name()));
+    let mut used = vec![false; legs.len()];
+    let mut out: Vec<(PointReference, Option<LegAttributes>)> = vec![];
+    let walk =
+        |start: &PointReference, used: &mut Vec<bool>, out: &mut Vec<(PointReference, Option<LegAttributes>)>| {
+            let mut current = start.clone();
+            while let Some(&i) = outgoing.get(&current).and_then(|e| e.iter().find(|&&i| !used[i])) {
+                used[i] = true;
+                if out.last().map(|(p, _)| p) != Some(&current) {
+                    out.push((current.clone(), None));
+                }
+                let (_, end, attributes) = &legs[i];
+                out.push((end.clone(), Some(attributes.clone())));
+                current = end.clone();
+            }
+        };
+    for start in starts {
+        walk(start, &mut used, &mut out);
+    }
+    // what is left: loops
+    for i in 0..legs.len() {
+        if !used[i] {
+            let start = legs[i].0.clone();
+            walk(&start, &mut used, &mut out);
+        }
+    }
+    out
 }
 
 impl AirwayDatabase {
@@ -76,17 +134,107 @@ impl AirwayDatabase {
 
     /// Load the airway database from an AIXM source.
     pub fn from_source(source: &dyn AixmSource) -> Result<Self, ThrustError> {
-        Ok(AirwayDatabase {
+        AirwayDatabase {
             airports: parse_features(source)?,
             navaids: parse_features(source)?,
             designated_points: parse_features(source)?,
             route_segments: parse_features(source)?,
             routes: parse_features(source)?,
-            arrival_legs: parse_optional_features(source)?,
-            departure_legs: parse_optional_features(source)?,
-            standard_instrument_arrivals: parse_optional_features(source)?,
-            standard_instrument_departures: parse_optional_features(source)?,
-        })
+            procedures: vec![],
+        }
+        .with_aixm_procedures(source)
+    }
+
+    /// The SIDs and STARs of an AIXM source, with their legs (the points
+    /// they refer to read, not the routes).
+    pub fn procedures_of(source: &dyn AixmSource) -> Result<Vec<ProcedureRecord>, ThrustError> {
+        let database = AirwayDatabase {
+            airports: parse_features(source)?,
+            navaids: parse_features(source)?,
+            designated_points: parse_features(source)?,
+            ..Default::default()
+        }
+        .with_aixm_procedures(source)?;
+        Ok(database.procedure_records())
+    }
+
+    /// The SIDs and STARs of an AIXM source (with their legs), if it has any.
+    fn with_aixm_procedures(mut self, source: &dyn AixmSource) -> Result<Self, ThrustError> {
+        let sids: HashMap<String, StandardInstrumentDeparture> = parse_optional_features(source)?;
+        let stars: HashMap<String, StandardInstrumentArrival> = parse_optional_features(source)?;
+        if sids.is_empty() && stars.is_empty() {
+            return Ok(self);
+        }
+        let departure_legs: HashMap<String, DepartureLeg> = parse_optional_features(source)?;
+        let arrival_legs: HashMap<String, ArrivalLeg> = parse_optional_features(source)?;
+        let mut legs: HashMap<String, AixmLegs> = HashMap::new();
+        for leg in departure_legs.into_values() {
+            if let Some(id) = leg.departure {
+                legs.entry(id).or_default().push((leg.start, leg.end, leg.attributes));
+            }
+        }
+        for leg in arrival_legs.into_values() {
+            if let Some(id) = leg.arrival {
+                legs.entry(id).or_default().push((leg.start, leg.end, leg.attributes));
+            }
+        }
+        let mut procedures: Vec<(&str, &str, bool, &Option<String>)> = sids
+            .values()
+            .map(|p| (p.designator.as_str(), p.identifier.as_str(), true, &p.airport_heliport))
+            .chain(
+                stars
+                    .values()
+                    .map(|p| (p.designator.as_str(), p.identifier.as_str(), false, &p.airport_heliport)),
+            )
+            .collect();
+        procedures.sort();
+        for (designator, id, departure, airport) in procedures {
+            let Some(legs) = legs.remove(id) else { continue };
+            let ordered = order_aixm_legs(legs);
+            let mut fixes = vec![];
+            let mut record_legs = vec![];
+            for (i, (point, attributes)) in ordered.into_iter().enumerate() {
+                let attributes = attributes.unwrap_or_default();
+                fn limit<'a>(value: &'a Option<String>, uom: &'a Option<String>) -> Option<(&'a str, Option<&'a str>)> {
+                    value.as_deref().map(|v| (v, uom.as_deref()))
+                }
+                record_legs.push(ProcedureLeg {
+                    sequence: i as u32 + 1,
+                    path_terminator: attributes.path_terminator.clone(),
+                    altitude: Constraint::from_limits(
+                        limit(&attributes.lower_limit, &attributes.lower_limit_uom),
+                        limit(&attributes.upper_limit, &attributes.upper_limit_uom),
+                        attributes.altitude_interpretation.as_deref(),
+                    ),
+                    speed: attributes.speed_limit.map(|v| {
+                        Constraint::from_speed(
+                            v,
+                            attributes.speed_limit_uom.as_deref(),
+                            attributes.speed_interpretation.as_deref(),
+                        )
+                    }),
+                    course: attributes.course,
+                    turn: attributes
+                        .turn_direction
+                        .as_deref()
+                        .and_then(|t| t.chars().next())
+                        .filter(|c| *c == 'L' || *c == 'R')
+                        .map(String::from),
+                    ..Default::default()
+                });
+                fixes.push(Some(point));
+            }
+            let record = ProcedureRecord {
+                kind: if departure { SID } else { STAR }.to_string(),
+                designator: designator.trim().to_string(),
+                source: source.label().to_string(),
+                legs: record_legs,
+                ..Default::default()
+            };
+            self.add_procedure(id, record, airport.clone(), fixes);
+        }
+        self.fill_database_designators();
+        Ok(self)
     }
 
     /// Add the features of another database: another AIXM data set, such as
@@ -168,26 +316,12 @@ impl AirwayDatabase {
             self.route_segments.insert(id, segment);
         }
         self.routes.extend(other.routes);
-        for (id, mut leg) in other.arrival_legs {
-            leg.start = point(leg.start);
-            leg.end = point(leg.end);
-            self.arrival_legs.insert(id, leg);
+        for mut procedure in other.procedures {
+            procedure.airport = airport(procedure.airport);
+            procedure.fixes = procedure.fixes.into_iter().map(|f| f.map(point)).collect();
+            self.procedures.push(procedure);
         }
-        for (id, mut leg) in other.departure_legs {
-            leg.start = point(leg.start);
-            leg.end = point(leg.end);
-            self.departure_legs.insert(id, leg);
-        }
-        for (id, mut star) in other.standard_instrument_arrivals {
-            star.airport_heliport = airport(star.airport_heliport);
-            star.connecting_points = star.connecting_points.into_iter().map(point).collect();
-            self.standard_instrument_arrivals.insert(id, star);
-        }
-        for (id, mut sid) in other.standard_instrument_departures {
-            sid.airport_heliport = airport(sid.airport_heliport);
-            sid.connecting_points = sid.connecting_points.into_iter().map(point).collect();
-            self.standard_instrument_departures.insert(id, sid);
-        }
+        self.fill_database_designators();
     }
 
     /// Two points of the same name closer than this (metres), in two data
@@ -277,67 +411,138 @@ impl AirwayDatabase {
         }
     }
 
-    /// Add a SID (`departure`) or a STAR through its fixes in order, at an
-    /// airport (the id of an airport of the database).
+    /// The name, kind (`fix`, `navaid`, `airport`) and position of a point.
+    fn point_info(&self, point: &PointReference) -> Option<(String, &'static str, f64, f64)> {
+        match point {
+            PointReference::DesignatedPoint(id) => self
+                .designated_points
+                .get(id)
+                .map(|p| (p.designator.trim().to_string(), "fix", p.latitude, p.longitude)),
+            PointReference::Navaid(id) => self.navaids.get(id).map(|n| {
+                (
+                    n.name.clone().unwrap_or_default().trim().to_string(),
+                    "navaid",
+                    n.latitude,
+                    n.longitude,
+                )
+            }),
+            PointReference::AirportHeliport(id) => self
+                .airports
+                .get(id)
+                .map(|a| (a.icao.trim().to_string(), "airport", a.latitude, a.longitude)),
+            PointReference::None => None,
+        }
+    }
+
+    /// Add a SID or a STAR (or one of its transitions): its record, the id
+    /// of its airport in the database, and the point of each of its legs
+    /// (none for a leg ending at an altitude). The airport (ICAO code) and
+    /// the names and positions of the points of the record are set from the
+    /// database.
     pub fn add_procedure(
         &mut self,
         id: &str,
-        departure: bool,
-        designator: &str,
+        mut record: ProcedureRecord,
         airport: Option<String>,
-        points: &[PointReference],
+        fixes: Vec<Option<PointReference>>,
     ) {
-        for (i, pair) in points.windows(2).enumerate() {
-            let leg = format!("{id}/{i}");
-            if departure {
-                self.departure_legs.insert(
-                    leg.clone(),
-                    DepartureLeg {
-                        identifier: leg,
-                        departure: Some(id.to_string()),
-                        start: pair[0].clone(),
-                        end: pair[1].clone(),
-                    },
-                );
-            } else {
-                self.arrival_legs.insert(
-                    leg.clone(),
-                    ArrivalLeg {
-                        identifier: leg,
-                        arrival: Some(id.to_string()),
-                        start: pair[0].clone(),
-                        end: pair[1].clone(),
-                    },
-                );
+        let _ = id;
+        if let Some(icao) = airport
+            .as_ref()
+            .and_then(|a| self.airports.get(a))
+            .map(|a| a.icao.trim().to_uppercase())
+        {
+            record.airport = Some(icao);
+        }
+        for (leg, fix) in record.legs.iter_mut().zip(&fixes) {
+            if let Some((name, kind, latitude, longitude)) = fix.as_ref().and_then(|f| self.point_info(f)) {
+                leg.fix = Some(name);
+                leg.fix_kind = Some(kind.to_string());
+                leg.latitude = Some(latitude);
+                leg.longitude = Some(longitude);
             }
         }
-        let connecting_points = match (points.first(), points.last()) {
-            (Some(first), Some(last)) => vec![if departure { last } else { first }.clone()],
-            _ => vec![],
+        self.procedures.push(DbProcedure { record, airport, fixes });
+    }
+
+    /// Set the designators of the navigation databases of the procedures
+    /// which do not have one (see [`fill_database_designators`]), once all
+    /// the procedures are added.
+    pub fn fill_database_designators(&mut self) {
+        fill_database_designators(self.procedures.iter_mut().map(|p| &mut p.record));
+    }
+
+    /// The procedures (SIDs and STARs, the transitions apart).
+    pub fn procedure_records(&self) -> Vec<ProcedureRecord> {
+        self.procedures.iter().map(|p| p.record.clone()).collect()
+    }
+
+    /// The procedures of a query (see [`resolve_procedures`]).
+    pub fn procedures(&self, query: &ProcedureQuery) -> Vec<ProcedureRecord> {
+        resolve_procedures(&self.procedure_records(), query)
+    }
+
+    /// The procedures of a query as routes (the points of their legs), for
+    /// the routes in field 15; with `all_transitions`, also each procedure
+    /// joined with each of its transitions.
+    pub fn procedure_routes(&self, query: &ProcedureQuery, all_transitions: bool) -> Vec<ResolvedRoute> {
+        let records: Vec<&ProcedureRecord> = self.procedures.iter().map(|p| &p.record).collect();
+        let legs = |i: usize| -> Vec<(usize, usize)> { (0..self.procedures[i].fixes.len()).map(|j| (i, j)).collect() };
+        let same = |a: &(usize, usize), b: &(usize, usize)| {
+            let (p, q) = (&self.procedures[a.0], &self.procedures[b.0]);
+            p.fixes[a.1].is_some() && p.fixes[a.1] == q.fixes[b.1]
+                || p.record.legs[a.1].fix.is_some()
+                    && p.record.legs[a.1].fix == q.record.legs[b.1].fix
+                    && p.record.legs[a.1].position().is_some()
+                    && p.record.legs[a.1].position() == q.record.legs[b.1].position()
         };
-        if departure {
-            self.standard_instrument_departures.insert(
-                id.to_string(),
-                StandardInstrumentDeparture {
-                    identifier: id.to_string(),
-                    designator: designator.to_string(),
-                    airport_heliport: airport,
-                    instruction: None,
-                    connecting_points,
-                },
-            );
-        } else {
-            self.standard_instrument_arrivals.insert(
-                id.to_string(),
-                StandardInstrumentArrival {
-                    identifier: id.to_string(),
-                    designator: designator.to_string(),
-                    airport_heliport: airport,
-                    instruction: None,
-                    connecting_points,
-                },
-            );
-        }
+        select_procedures(&records, query, all_transitions)
+            .into_iter()
+            .filter_map(|selection| {
+                let (sid, name) = {
+                    let r = records[selection.body.or(selection.transition)?];
+                    (r.is_sid(), r.designator.clone())
+                };
+                let path = match (selection.body, selection.transition) {
+                    (Some(b), Some(t)) => join_legs(sid, &legs(b), &legs(t), same),
+                    (Some(i), None) | (None, Some(i)) => legs(i),
+                    (None, None) => return None,
+                };
+                let mut points: Vec<ResolvedPoint> = vec![];
+                // a SID starting with legs ending at an altitude (`CA`): from
+                // the airport
+                if let Some(&(i, j)) = path.first().filter(|_| sid) {
+                    if self.procedures[i].fixes[j].is_none() {
+                        if let Some(airport) = &self.procedures[i].airport {
+                            let point = ResolvedPoint::from_db(&PointReference::AirportHeliport(airport.clone()), self);
+                            if !matches!(point, ResolvedPoint::None) {
+                                points.push(point);
+                            }
+                        }
+                    }
+                }
+                for (i, j) in path {
+                    let Some(fix) = &self.procedures[i].fixes[j] else {
+                        continue;
+                    };
+                    let point = ResolvedPoint::from_db(fix, self);
+                    if !matches!(point, ResolvedPoint::None) && points.last() != Some(&point) {
+                        points.push(point);
+                    }
+                }
+                let segments: Vec<ResolvedRouteSegment> = points
+                    .windows(2)
+                    .map(|pair| ResolvedRouteSegment {
+                        start: pair[0].clone(),
+                        end: pair[1].clone(),
+                        name: Some(name.clone()),
+                        altitude: None,
+                        speed: None,
+                    })
+                    .collect();
+                (!segments.is_empty()).then_some(ResolvedRoute { segments, name })
+            })
+            .collect()
     }
 
     /// The number of airports, navaids, designated points and routes.
@@ -350,81 +555,36 @@ impl AirwayDatabase {
         )
     }
 
-    /// Resolve SID connecting points by procedure designator.
+    /// The last points of the SIDs of a designator.
     pub fn resolve_sid_points(&self, name: &str) -> Vec<ResolvedPoint> {
-        let sid_ids = self
-            .standard_instrument_departures
-            .values()
-            .filter(|sid| sid.designator.trim().eq_ignore_ascii_case(name))
-            .map(|sid| sid.identifier.clone())
-            .collect::<std::collections::HashSet<_>>();
-
-        let fallback_points = self
-            .standard_instrument_departures
-            .values()
-            .filter(|sid| sid.designator.trim().eq_ignore_ascii_case(name))
-            .flat_map(|sid| sid.connecting_points.iter().cloned())
-            .collect::<Vec<_>>();
-
-        let exit_points = self.procedure_exit_points(&sid_ids, true);
-        let points_to_resolve = if exit_points.is_empty() {
-            fallback_points
-        } else {
-            exit_points
-        };
-
-        let mut points = points_to_resolve
-            .iter()
-            .map(|p| ResolvedPoint::from_db(p, self))
-            .filter(|p| !matches!(p, ResolvedPoint::None))
-            .collect::<Vec<_>>();
-        points.sort_by_key(|p| format!("{p:?}"));
-        points.dedup();
-        points
+        self.procedure_ends(SID, name)
     }
 
-    /// Resolve STAR connecting points by procedure designator.
+    /// The first points of the STARs of a designator.
     pub fn resolve_star_points(&self, name: &str) -> Vec<ResolvedPoint> {
-        let star_ids = self
-            .standard_instrument_arrivals
-            .values()
-            .filter(|star| star.designator.trim().eq_ignore_ascii_case(name))
-            .map(|star| star.identifier.clone())
-            .collect::<std::collections::HashSet<_>>();
+        self.procedure_ends(STAR, name)
+    }
 
-        let fallback_points = self
-            .standard_instrument_arrivals
-            .values()
-            .filter(|star| star.designator.trim().eq_ignore_ascii_case(name))
-            .flat_map(|star| star.connecting_points.iter().cloned())
-            .collect::<Vec<_>>();
-
-        let entry_points = self.procedure_entry_points(&star_ids, false);
-        let points_to_resolve = if entry_points.is_empty() {
-            fallback_points
-        } else {
-            entry_points
+    fn procedure_ends(&self, kind: &str, name: &str) -> Vec<ResolvedPoint> {
+        let query = ProcedureQuery {
+            designator: name,
+            kind: Some(kind),
+            ..Default::default()
         };
-
-        let mut points = points_to_resolve
-            .iter()
-            .map(|p| ResolvedPoint::from_db(p, self))
-            .filter(|p| !matches!(p, ResolvedPoint::None))
-            .collect::<Vec<_>>();
+        let mut points: Vec<ResolvedPoint> = self
+            .procedure_routes(&query, false)
+            .into_iter()
+            .filter_map(|route| {
+                if kind == SID {
+                    route.segments.last().map(|s| s.end.clone())
+                } else {
+                    route.segments.first().map(|s| s.start.clone())
+                }
+            })
+            .collect();
         points.sort_by_key(|p| format!("{p:?}"));
         points.dedup();
         points
-    }
-
-    /// Whether a procedure belongs to an airport (ICAO code); any airport if None.
-    fn procedure_at(&self, airport_ref: &Option<String>, icao: Option<&str>) -> bool {
-        match icao {
-            None => true,
-            Some(icao) => airport_ref
-                .as_ref()
-                .and_then(|id| self.airports.get(id))
-                .is_some_and(|airport| airport.icao.trim().eq_ignore_ascii_case(icao.trim())),
-        }
     }
 
     /// Resolve SID procedures by designator as route-like segments.
@@ -435,37 +595,13 @@ impl AirwayDatabase {
     /// Resolve SID procedures by designator, departing from an airport (ICAO
     /// code) if given, as route-like segments.
     pub fn resolve_sid_routes_at(&self, name: &str, origin: Option<&str>) -> Vec<ResolvedRoute> {
-        self.standard_instrument_departures
-            .values()
-            .filter(|sid| sid.designator.trim().eq_ignore_ascii_case(name))
-            .filter(|sid| self.procedure_at(&sid.airport_heliport, origin))
-            .map(|sid| {
-                let segments = self
-                    .departure_legs
-                    .values()
-                    .filter(|leg| leg.departure.as_ref().is_some_and(|id| id == &sid.identifier))
-                    .filter_map(|leg| {
-                        let start = ResolvedPoint::from_db(&leg.start, self);
-                        let end = ResolvedPoint::from_db(&leg.end, self);
-                        if matches!(start, ResolvedPoint::None) || matches!(end, ResolvedPoint::None) {
-                            None
-                        } else {
-                            Some(ResolvedRouteSegment {
-                                start,
-                                end,
-                                name: Some(sid.designator.clone()),
-                                altitude: None,
-                                speed: None,
-                            })
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                ResolvedRoute {
-                    segments: order_route_segments(segments),
-                    name: sid.designator.clone(),
-                }
-            })
-            .collect()
+        let query = ProcedureQuery {
+            designator: name,
+            kind: Some(SID),
+            airport: origin,
+            ..Default::default()
+        };
+        self.procedure_routes(&query, false)
     }
 
     /// Resolve STAR procedures by designator as route-like segments.
@@ -476,202 +612,14 @@ impl AirwayDatabase {
     /// Resolve STAR procedures by designator, arriving at an airport (ICAO
     /// code) if given, as route-like segments.
     pub fn resolve_star_routes_at(&self, name: &str, destination: Option<&str>) -> Vec<ResolvedRoute> {
-        self.standard_instrument_arrivals
-            .values()
-            .filter(|star| star.designator.trim().eq_ignore_ascii_case(name))
-            .filter(|star| self.procedure_at(&star.airport_heliport, destination))
-            .map(|star| {
-                let segments = self
-                    .arrival_legs
-                    .values()
-                    .filter(|leg| leg.arrival.as_ref().is_some_and(|id| id == &star.identifier))
-                    .filter_map(|leg| {
-                        let start = ResolvedPoint::from_db(&leg.start, self);
-                        let end = ResolvedPoint::from_db(&leg.end, self);
-                        if matches!(start, ResolvedPoint::None) || matches!(end, ResolvedPoint::None) {
-                            None
-                        } else {
-                            Some(ResolvedRouteSegment {
-                                start,
-                                end,
-                                name: Some(star.designator.clone()),
-                                altitude: None,
-                                speed: None,
-                            })
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                ResolvedRoute {
-                    segments: order_route_segments(segments),
-                    name: star.designator.clone(),
-                }
-            })
-            .collect()
-    }
-
-    fn procedure_exit_points(
-        &self,
-        procedure_ids: &std::collections::HashSet<String>,
-        is_departure: bool,
-    ) -> Vec<PointReference> {
-        let legs: Vec<(PointReference, PointReference)> = if is_departure {
-            self.departure_legs
-                .values()
-                .filter(|leg| leg.departure.as_ref().is_some_and(|id| procedure_ids.contains(id)))
-                .map(|leg| (leg.start.clone(), leg.end.clone()))
-                .collect()
-        } else {
-            self.arrival_legs
-                .values()
-                .filter(|leg| leg.arrival.as_ref().is_some_and(|id| procedure_ids.contains(id)))
-                .map(|leg| (leg.start.clone(), leg.end.clone()))
-                .collect()
+        let query = ProcedureQuery {
+            designator: name,
+            kind: Some(STAR),
+            airport: destination,
+            ..Default::default()
         };
-
-        let mut indegree: HashMap<String, usize> = HashMap::new();
-        let mut outdegree: HashMap<String, usize> = HashMap::new();
-        let mut refs: HashMap<String, PointReference> = HashMap::new();
-
-        for (start, end) in &legs {
-            let s = start.name();
-            let e = end.name();
-
-            if !s.is_empty() {
-                refs.insert(s.clone(), start.clone());
-                outdegree.entry(s).and_modify(|v| *v += 1).or_insert(1);
-            }
-            if !e.is_empty() {
-                refs.insert(e.clone(), end.clone());
-                indegree.entry(e).and_modify(|v| *v += 1).or_insert(1);
-            }
-        }
-
-        refs.into_iter()
-            .filter_map(|(name, point_ref)| {
-                if point_ref.is_airport_heliport() {
-                    return None;
-                }
-                let in_d = *indegree.get(&name).unwrap_or(&0);
-                let out_d = *outdegree.get(&name).unwrap_or(&0);
-                if out_d == 0 && in_d > 0 {
-                    Some(point_ref)
-                } else {
-                    None
-                }
-            })
-            .collect()
+        self.procedure_routes(&query, false)
     }
-
-    fn procedure_entry_points(
-        &self,
-        procedure_ids: &std::collections::HashSet<String>,
-        is_departure: bool,
-    ) -> Vec<PointReference> {
-        let legs: Vec<(PointReference, PointReference)> = if is_departure {
-            self.departure_legs
-                .values()
-                .filter(|leg| leg.departure.as_ref().is_some_and(|id| procedure_ids.contains(id)))
-                .map(|leg| (leg.start.clone(), leg.end.clone()))
-                .collect()
-        } else {
-            self.arrival_legs
-                .values()
-                .filter(|leg| leg.arrival.as_ref().is_some_and(|id| procedure_ids.contains(id)))
-                .map(|leg| (leg.start.clone(), leg.end.clone()))
-                .collect()
-        };
-
-        let mut indegree: HashMap<String, usize> = HashMap::new();
-        let mut outdegree: HashMap<String, usize> = HashMap::new();
-        let mut refs: HashMap<String, PointReference> = HashMap::new();
-
-        for (start, end) in &legs {
-            let s = start.name();
-            let e = end.name();
-
-            if !s.is_empty() {
-                refs.insert(s.clone(), start.clone());
-                outdegree.entry(s).and_modify(|v| *v += 1).or_insert(1);
-            }
-            if !e.is_empty() {
-                refs.insert(e.clone(), end.clone());
-                indegree.entry(e).and_modify(|v| *v += 1).or_insert(1);
-            }
-        }
-
-        refs.into_iter()
-            .filter_map(|(name, point_ref)| {
-                if point_ref.is_airport_heliport() {
-                    return None;
-                }
-                let in_d = *indegree.get(&name).unwrap_or(&0);
-                let out_d = *outdegree.get(&name).unwrap_or(&0);
-                if in_d == 0 && out_d > 0 {
-                    Some(point_ref)
-                } else {
-                    None
-                }
-            })
-            .collect()
-    }
-}
-
-fn order_route_segments(segments: Vec<ResolvedRouteSegment>) -> Vec<ResolvedRouteSegment> {
-    let mut out_map: HashMap<ResolvedPoint, Vec<ResolvedRouteSegment>> = HashMap::new();
-    let mut indegree: HashMap<ResolvedPoint, usize> = HashMap::new();
-
-    for segment in segments {
-        out_map.entry(segment.start.clone()).or_default().push(segment.clone());
-        indegree.entry(segment.start.clone()).or_insert(0);
-        indegree.entry(segment.end.clone()).and_modify(|v| *v += 1).or_insert(1);
-    }
-
-    for edges in out_map.values_mut() {
-        edges.sort_by_key(|e| format!("{}", e.end));
-    }
-
-    let mut starts = indegree
-        .iter()
-        .filter_map(|(point, deg)| if *deg == 0 { Some(point.clone()) } else { None })
-        .collect::<Vec<_>>();
-    starts.sort_by_key(|p| format!("{p}"));
-
-    let mut ordered = Vec::new();
-
-    let walk_from = |start: ResolvedPoint,
-                     out_map: &mut HashMap<ResolvedPoint, Vec<ResolvedRouteSegment>>,
-                     ordered: &mut Vec<ResolvedRouteSegment>| {
-        let mut current = start;
-        loop {
-            let next = out_map
-                .get_mut(&current)
-                .and_then(|edges| if edges.is_empty() { None } else { Some(edges.remove(0)) });
-            if let Some(segment) = next {
-                current = segment.end.clone();
-                ordered.push(segment);
-            } else {
-                break;
-            }
-        }
-    };
-
-    for start in starts {
-        walk_from(start, &mut out_map, &mut ordered);
-    }
-
-    loop {
-        let mut keys = out_map
-            .iter()
-            .filter_map(|(k, v)| if v.is_empty() { None } else { Some(k.clone()) })
-            .collect::<Vec<_>>();
-        if keys.is_empty() {
-            break;
-        }
-        keys.sort_by_key(|p| format!("{p}"));
-        walk_from(keys.remove(0), &mut out_map, &mut ordered);
-    }
-
-    ordered
 }
 
 /// The segments of a route, in order along the route, from segments in any
@@ -1181,6 +1129,14 @@ impl ResolvedRoute {
     }
 }
 
+/// The departure or arrival airport of a route (ICAO code) and its runway,
+/// if known, to select the variant of a SID or a STAR.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Endpoint<'a> {
+    pub airport: Option<&'a str>,
+    pub runway: Option<&'a str>,
+}
+
 #[derive(Debug)]
 enum EnrichedCandidates {
     Point((Vec<ResolvedPoint>, Option<Altitude>, Option<Speed>)),
@@ -1209,6 +1165,42 @@ impl AirwayDatabase {
         origin: Option<&str>,
         destination: Option<&str>,
     ) -> Vec<ResolvedRouteSegment> {
+        let endpoint = |airport| Endpoint { airport, runway: None };
+        self.enrich_route_at(elements, endpoint(origin), endpoint(destination))
+    }
+
+    /// Enrich a sequence of Field15Elements into resolved route segments, as
+    /// [`enrich_route`](Self::enrich_route), with the departure and arrival
+    /// airports and runways to select the SID and STAR procedures (the
+    /// variant of the procedure for the runway, see [`resolve_procedures`]).
+    /// A procedure not published for the given airport and runway is looked
+    /// for at any airport, for any runway.
+    pub fn enrich_route_at(
+        &self,
+        elements: Vec<Field15Element>,
+        origin: Endpoint,
+        destination: Endpoint,
+    ) -> Vec<ResolvedRouteSegment> {
+        let lookup = |kind: &str, name: &str, at: &Endpoint| {
+            let query = ProcedureQuery {
+                designator: name,
+                kind: Some(kind),
+                airport: at.airport,
+                runway: at.runway,
+                transition: None,
+            };
+            let mut routes = self.procedure_routes(&query, true);
+            if routes.is_empty() && (at.airport.is_some() || at.runway.is_some()) {
+                tracing::warn!("No {} '{}' found at {:?}, looking at any airport", kind, name, at);
+                let any = ProcedureQuery {
+                    airport: None,
+                    runway: None,
+                    ..query
+                };
+                routes = self.procedure_routes(&any, true);
+            }
+            routes
+        };
         let mut altitude = None;
         let mut speed = None;
 
@@ -1259,11 +1251,7 @@ impl AirwayDatabase {
                     }
                 }
                 Field15Element::Connector(Connector::Sid(name)) => {
-                    let mut lookup = self.resolve_sid_routes_at(name, origin);
-                    if lookup.is_empty() && origin.is_some() {
-                        tracing::warn!("No SID '{}' found at {:?}, looking at any airport", name, origin);
-                        lookup = self.resolve_sid_routes(name);
-                    }
+                    let lookup = lookup(SID, name, &origin);
                     if lookup.is_empty() {
                         tracing::warn!("No SID found for identifier '{}'", name);
                         resolved.push(EnrichedCandidates::Direct());
@@ -1277,11 +1265,7 @@ impl AirwayDatabase {
                     }
                 }
                 Field15Element::Connector(Connector::Star(name)) => {
-                    let mut lookup = self.resolve_star_routes_at(name, destination);
-                    if lookup.is_empty() && destination.is_some() {
-                        tracing::warn!("No STAR '{}' found at {:?}, looking at any airport", name, destination);
-                        lookup = self.resolve_star_routes(name);
-                    }
+                    let lookup = lookup(STAR, name, &destination);
                     if lookup.is_empty() {
                         tracing::warn!("No STAR found for identifier '{}'", name);
                         resolved.push(EnrichedCandidates::Direct());
@@ -1599,7 +1583,7 @@ fn haversine(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
 #[cfg(test)]
 mod chain_tests {
     use super::*;
-    use crate::data::core::aixm::designated_point::DesignatedPoint;
+    use crate::data::core::aixm51::designated_point::DesignatedPoint;
 
     fn point(code: &str) -> ResolvedPoint {
         ResolvedPoint::DesignatedPoint(DesignatedPoint {

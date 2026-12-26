@@ -7,7 +7,10 @@
 //! - North Atlantic track messages, sent in parts by Gander (CZQX) and
 //!   Shanwick (EGGX), with [`parse_nat`];
 //! - the public FAA feed of the current North Atlantic tracks
-//!   (<https://nms.aim.faa.gov/datanat/nat.json>), with [`parse_faa_nat`].
+//!   (<https://nms.aim.faa.gov/datanat/nat.json>), with [`parse_faa_nat`];
+//! - the FAA text page of the same messages
+//!   (<https://notams.aim.faa.gov/nat.html>), with [`parse_faa_nat_text`],
+//!   which [`fetch_faa_nat`] falls back to when the feed fails.
 //!
 //! Named points come without coordinates: [`resolve_points`] places them
 //! with any source of navigation points.
@@ -19,6 +22,10 @@ use crate::error::ThrustError;
 
 /// The public FAA feed of the current North Atlantic tracks.
 pub const FAA_NAT_URL: &str = "https://nms.aim.faa.gov/datanat/nat.json";
+
+/// The FAA text page of the current North Atlantic track messages, the
+/// fallback of [`fetch_faa_nat`].
+pub const FAA_NAT_TEXT_URL: &str = "https://notams.aim.faa.gov/nat.html";
 
 /// A point of an oceanic track: a named fix, or coordinates.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -430,8 +437,109 @@ where
     unresolved
 }
 
-/// Fetches and parses the current North Atlantic tracks from the FAA.
+/// Parses the FAA text page of North Atlantic track messages
+/// (<https://notams.aim.faa.gov/nat.html>): the messages of Gander and
+/// Shanwick, each after a header line ending with the address of the
+/// center (`EGGXZOZX`, `CZQXZQZX`).
+///
+/// The page does not tell the year: the validity periods are dated in
+/// `year`.
+pub fn parse_faa_nat_text(raw: &str, year: i32) -> Vec<OceanicTrack> {
+    // control characters of the teletype messages, and HTML tags
+    let text = raw.replace(['\u{2}', '\u{3}', '\u{b}', '\r'], "\n");
+    let mut plain = String::with_capacity(text.len());
+    let mut in_tag = false;
+    for c in text.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => {
+                in_tag = false;
+                plain.push(' ');
+            }
+            _ if !in_tag => plain.push(c),
+            _ => {}
+        }
+    }
+
+    // one message per center
+    let mut messages: Vec<(Option<String>, String)> = vec![(None, String::new())];
+    for line in plain.lines().map(|l| l.trim().trim_start_matches('(')) {
+        if line.ends_with("ZOZX") || line.ends_with("ZQZX") {
+            // `171125 EGGXZOZX` → EGGX
+            let center = line
+                .split_whitespace()
+                .last()
+                .and_then(|address| address.get(..4))
+                .map(str::to_string);
+            messages.push((center, String::new()));
+            continue;
+        }
+        let body = &mut messages.last_mut().expect("not empty").1;
+        body.push_str(line);
+        body.push('\n');
+    }
+    messages
+        .into_iter()
+        .flat_map(|(center, body)| {
+            let mut tracks = parse_nat(&body, year);
+            for track in &mut tracks {
+                track.source = center.clone();
+            }
+            tracks
+        })
+        .collect()
+}
+
+/// Fetches and parses the current North Atlantic tracks from the FAA: the
+/// JSON feed ([`FAA_NAT_URL`]), or when it fails or has no tracks, the text
+/// page ([`FAA_NAT_TEXT_URL`]).
 pub fn fetch_faa_nat() -> Result<Vec<OceanicTrack>, ThrustError> {
+    with_fallback(fetch_faa_nat_json, fetch_faa_nat_text)
+}
+
+/// [`fetch_faa_nat`] with another client: `get` returns the text of a URL
+/// ([`FAA_NAT_URL`], then [`FAA_NAT_TEXT_URL`] when the feed fails or has
+/// no tracks), the text page being dated in `year`. This is how the
+/// bindings fetch the tracks (with the HTTP client of their platform), with
+/// the same fallback.
+pub fn fetch_faa_nat_with(
+    mut get: impl FnMut(&str) -> Result<String, ThrustError>,
+    year: i32,
+) -> Result<Vec<OceanicTrack>, ThrustError> {
+    let json = get(FAA_NAT_URL).and_then(|text| parse_faa_nat(&text));
+    with_fallback(|| json, || Ok(parse_faa_nat_text(&get(FAA_NAT_TEXT_URL)?, year)))
+}
+
+/// The tracks of `primary`, or of `fallback` when `primary` fails or finds
+/// no track. When both fail, the error tells both reasons.
+fn with_fallback(
+    primary: impl FnOnce() -> Result<Vec<OceanicTrack>, ThrustError>,
+    fallback: impl FnOnce() -> Result<Vec<OceanicTrack>, ThrustError>,
+) -> Result<Vec<OceanicTrack>, ThrustError> {
+    let first = match primary() {
+        Ok(tracks) if !tracks.is_empty() => return Ok(tracks),
+        other => other,
+    };
+    match (first, fallback()) {
+        (_, Ok(tracks)) if !tracks.is_empty() => Ok(tracks),
+        (Ok(empty), _) => Ok(empty),
+        // the primary source failed, the fallback has no track
+        (Err(e), Ok(_)) => Err(e),
+        (Err(e1), Err(e2)) => Err(format!("FAA NAT feed: {e1}; text page: {e2}").into()),
+    }
+}
+
+#[cfg(feature = "net")]
+fn fetch_text(url: &str) -> Result<String, ThrustError> {
+    Ok(reqwest::blocking::Client::new()
+        .get(url)
+        .timeout(std::time::Duration::from_secs(60))
+        .send()?
+        .error_for_status()?
+        .text()?)
+}
+
+fn fetch_faa_nat_json() -> Result<Vec<OceanicTrack>, ThrustError> {
     #[cfg(not(feature = "net"))]
     {
         Err("network fetch is disabled; enable feature 'net'".into())
@@ -439,13 +547,21 @@ pub fn fetch_faa_nat() -> Result<Vec<OceanicTrack>, ThrustError> {
 
     #[cfg(feature = "net")]
     {
-        let text = reqwest::blocking::Client::new()
-            .get(FAA_NAT_URL)
-            .timeout(std::time::Duration::from_secs(60))
-            .send()?
-            .error_for_status()?
-            .text()?;
-        parse_faa_nat(&text)
+        parse_faa_nat(&fetch_text(FAA_NAT_URL)?)
+    }
+}
+
+fn fetch_faa_nat_text() -> Result<Vec<OceanicTrack>, ThrustError> {
+    #[cfg(not(feature = "net"))]
+    {
+        Err("network fetch is disabled; enable feature 'net'".into())
+    }
+
+    #[cfg(feature = "net")]
+    {
+        use chrono::Datelike;
+        let year = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).year();
+        Ok(parse_faa_nat_text(&fetch_text(FAA_NAT_TEXT_URL)?, year))
     }
 }
 
@@ -622,6 +738,57 @@ END OF PART TWO OF TWO PARTS";
         assert_eq!(tracks[0].source.as_deref(), Some("EGGX"));
         assert_eq!(tracks[0].notam.as_deref(), Some("EGGX1231/26"));
         assert_eq!(tracks[1].tmi.as_deref(), Some("365"));
+    }
+
+    #[test]
+    fn faa_text_page() {
+        let page = format!("<html><pre>\u{2}FF CYZZ\n171200 CZQXZQZX\n({NAT_PART_1}\n{NAT_PART_2})\u{3}</pre></html>");
+        let tracks = parse_faa_nat_text(&page, 2026);
+        assert_eq!(tracks.iter().map(|t| t.ident.as_str()).collect::<Vec<_>>(), ["A", "B"]);
+        assert_eq!(tracks[0].source.as_deref(), Some("CZQX"));
+        assert_eq!(tracks[0].valid_from.as_deref(), Some("2026-12-31T11:30:00Z"));
+        assert_eq!(tracks[1].tmi.as_deref(), Some("365"));
+    }
+
+    #[test]
+    fn fallback() {
+        let track = || parse_nat(NAT_PART_1, 2026);
+        let fail = || -> Result<Vec<OceanicTrack>, ThrustError> { Err("down".into()) };
+        let none = || -> Result<Vec<OceanicTrack>, ThrustError> { Ok(Vec::new()) };
+        let never = || -> Result<Vec<OceanicTrack>, ThrustError> { panic!("fallback called") };
+
+        // the primary source works: no fallback
+        assert_eq!(with_fallback(|| Ok(track()), never).unwrap(), track());
+        // the primary source fails, or has no track: the fallback
+        assert_eq!(with_fallback(fail, || Ok(track())).unwrap(), track());
+        assert_eq!(with_fallback(none, || Ok(track())).unwrap(), track());
+        // both fail: both reasons
+        let error = with_fallback(fail, fail).unwrap_err().to_string();
+        assert!(error.contains("FAA NAT feed") && error.contains("text page"), "{error}");
+        // no track anywhere, but no error from the primary source
+        assert!(with_fallback(none, fail).unwrap().is_empty());
+        // the primary error, when the fallback has no track
+        assert!(with_fallback(fail, none).unwrap_err().to_string().contains("down"));
+    }
+
+    #[test]
+    fn fetch_with() {
+        let page = format!("<pre>\u{2}FF CYZZ\n171200 CZQXZQZX\n({NAT_PART_1}\n{NAT_PART_2})\u{3}</pre>");
+        let mut urls = Vec::new();
+        let tracks = fetch_faa_nat_with(
+            |url| {
+                urls.push(url.to_string());
+                if url == FAA_NAT_URL {
+                    Err("down".into())
+                } else {
+                    Ok(page.clone())
+                }
+            },
+            2026,
+        )
+        .unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(urls, [FAA_NAT_URL, FAA_NAT_TEXT_URL]);
     }
 
     #[test]

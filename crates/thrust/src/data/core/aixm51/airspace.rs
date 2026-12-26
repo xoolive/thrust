@@ -106,6 +106,24 @@ pub struct Airspace {
     pub volumes: Vec<AirspaceVolume>,
 }
 
+impl Airspace {
+    /// The designator by which the airspace is looked up: its designator,
+    /// or its name when it has none but has a type other than PART (the
+    /// restricted, danger and prohibited areas of the AIP data set of China
+    /// have a nil designator and their designator as name, e.g. ZB(R)803).
+    /// None for the parts of other airspaces (EUROCONTROL), only seen
+    /// through them.
+    pub fn lookup_designator(&self) -> Option<&str> {
+        if let Some(designator) = &self.designator {
+            return Some(designator);
+        }
+        match self.type_.as_deref() {
+            Some(type_) if !type_.eq_ignore_ascii_case("PART") => self.name.as_deref(),
+            _ => None,
+        }
+    }
+}
+
 impl AixmFeature for Airspace {
     const FEATURE: &'static str = "Airspace";
 
@@ -254,4 +272,41 @@ pub fn parse_airspaces(source: &dyn AixmSource) -> Result<HashMap<String, Airspa
         }
     }
     Ok(airspaces)
+}
+
+/// A volume with a boundary: its polygon, (latitude, longitude), and its
+/// lower and upper limits in flight levels.
+pub type BoundedVolume = (Vec<(f64, f64)>, Option<f64>, Option<f64>);
+
+/// The volumes of an airspace with a boundary, its own or those of the
+/// airspaces it refers to (with the limits of the referring volume when it
+/// has some, as for a horizontal projection), in flight levels.
+///
+/// The airspaces of EUROCONTROL (LFBBCTA, LFBB) are made of others: their
+/// volumes refer to the parts they are made of; those of the AIP data set
+/// of China have their own boundaries.
+pub fn bounded_volumes(id: &str, airspaces: &HashMap<String, Airspace>) -> Vec<BoundedVolume> {
+    fn compose(id: &str, airspaces: &HashMap<String, Airspace>, depth: usize) -> Vec<BoundedVolume> {
+        let Some(airspace) = airspaces.get(id) else {
+            return vec![];
+        };
+        if depth > 8 {
+            return vec![];
+        }
+        let mut volumes = vec![];
+        for volume in &airspace.volumes {
+            let lower = AirspaceVolume::flight_level(volume.lower_limit.as_deref(), volume.lower_limit_uom.as_deref());
+            let upper = AirspaceVolume::flight_level(volume.upper_limit.as_deref(), volume.upper_limit_uom.as_deref());
+            if volume.polygon.len() >= 3 {
+                volumes.push((volume.polygon.clone(), lower, upper));
+            } else if let Some(component) = &volume.component_airspace {
+                let own = volume.lower_limit.is_some() || volume.upper_limit.is_some();
+                for (polygon, l, u) in compose(component, airspaces, depth + 1) {
+                    volumes.push(if own { (polygon, lower, upper) } else { (polygon, l, u) });
+                }
+            }
+        }
+        volumes
+    }
+    compose(id, airspaces, 0)
 }

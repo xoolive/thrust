@@ -1,196 +1,94 @@
+//! Tests on the real data sets, in the folder `AIRAC_DATA` (one sub-folder
+//! per source: `faa_arcgis/`, `faa_nasr/`, `eurocontrol_aixm/AIRAC_XXXX/`,
+//! `eurocontrol_ddr/`), read from the environment or a `.env` file. A test
+//! is skipped when its data is missing; with `AIRAC_TEST_DOWNLOAD=1` (and
+//! the feature `net`), the FAA data are downloaded into `AIRAC_DATA` first.
+
 use dotenvy::dotenv;
-#[cfg(feature = "net")]
-use reqwest::blocking::Client;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(feature = "net")]
-use std::thread;
-#[cfg(feature = "net")]
-use std::time::Duration;
 
-use thrust::data::airac::effective_date_from_airac_code;
 use thrust::data::eurocontrol::aixm::airport_heliport::parse_airport_heliport_zip_file;
 use thrust::data::eurocontrol::aixm::designated_point::parse_designated_point_zip_file;
 use thrust::data::eurocontrol::aixm::navaid::parse_navaid_zip_file;
 use thrust::data::eurocontrol::database::{AirwayDatabase, ResolvedRoute};
 use thrust::data::eurocontrol::ddr::navpoints::parse_navpoints_path;
 use thrust::data::eurocontrol::ddr::routes::parse_routes_path;
-use thrust::data::faa::nasr::parse_field15_data_from_nasr_bytes;
+use thrust::data::faa::nasr::{parse_field15_data_from_nasr_bytes, NasrFiles};
 
-const FAA_ARCGIS_BASE: &str = "https://opendata.arcgis.com/datasets";
-const FAA_ARCGIS_AIRPORTS_DATASET: &str = "e747ab91a11045e8b3f8a3efd093d3b5_0";
-const FAA_ARCGIS_DESIGNATED_POINTS_DATASET: &str = "861043a88ff4486c97c3789e7dcdccc6_0";
-const FAA_ARCGIS_NAVAID_COMPONENTS_DATASET: &str = "c9254c171b6741d3a5e494860761443a_0";
-const FAA_ARCGIS_ATS_ROUTES_DATASET: &str = "acf64966af5f48a1a40fdbcb31238ba7_0";
+/// The EUROCONTROL cycle tested (the place names asserted below are
+/// checked on it).
+const EUROCONTROL_AIRAC: &str = "2413";
+/// The DDR data set tested.
+const DDR_FILE: &str = "ENV_PostOPS_AIRAC_2111_04NOV2021_With_Airspace_Closure.zip";
+/// The NASR cycle downloaded when none is there (`AIRAC_TEST_DOWNLOAD=1`).
 #[cfg(feature = "net")]
-const FAA_NASR_BASE: &str = "https://nfdc.faa.gov/webContent/28DaySub";
+const NASR_AIRAC: &str = "2508";
 
-fn maybe_load_dotenv() {
+/// The sub-folder of a source in `AIRAC_DATA`, if set.
+fn airac_data(source: &str) -> Option<PathBuf> {
     let _ = dotenv();
+    let root = env::var("AIRAC_DATA").ok().filter(|v| !v.is_empty())?;
+    let root = match root.strip_prefix("~/") {
+        Some(rest) => PathBuf::from(env::var("HOME").ok()?).join(rest),
+        None => PathBuf::from(root),
+    };
+    Some(root.join(source))
 }
 
-fn cache_root() -> PathBuf {
-    env::var("FAA_TEST_DATA_DIR").map(PathBuf::from).unwrap_or_else(|_| {
-        let home = env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        PathBuf::from(home).join(".cache").join("thrust-faa")
-    })
+fn download_allowed() -> bool {
+    cfg!(feature = "net") && env::var("AIRAC_TEST_DOWNLOAD").is_ok_and(|v| v == "1")
 }
 
-fn fetch_url_to_path(url: &str, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    if path.exists() && path.metadata()?.len() > 0 {
-        return Ok(());
+/// The folder of the FAA ArcGIS layers, if its files are there (downloaded
+/// first if allowed).
+fn arcgis_folder() -> Option<PathBuf> {
+    let folder = airac_data("faa_arcgis")?;
+    let present = |folder: &Path| {
+        [
+            "faa_airports.json",
+            "faa_designated_points.json",
+            "faa_navaid_components.json",
+            "faa_ats_routes.json",
+        ]
+        .iter()
+        .all(|name| folder.join(name).metadata().is_ok_and(|m| m.len() > 0))
+    };
+    if !present(&folder) && download_allowed() {
+        #[cfg(feature = "net")]
+        thrust::data::faa::arcgis::download_faa_arcgis(&folder).expect("unable to download the FAA ArcGIS layers");
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    #[cfg(feature = "net")]
-    {
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::limited(10))
-            .user_agent("thrust-tests/0.1")
-            .build()?;
-        let mut last_error: Option<reqwest::Error> = None;
-        for attempt in 0..5 {
-            match client.get(url).send().and_then(|resp| resp.error_for_status()) {
-                Ok(resp) => {
-                    let body = resp.bytes()?;
-                    fs::write(path, &body)?;
-                    return Ok(());
-                }
-                Err(err) => {
-                    last_error = Some(err);
-                    if attempt < 4 {
-                        thread::sleep(Duration::from_secs(2_u64.pow((attempt as u32).min(4))));
-                    }
-                }
-            }
-        }
-
-        match last_error {
-            Some(err) => Err(Box::new(err)),
-            None => Err("request failed without an error".into()),
-        }
-    }
-
-    #[cfg(not(feature = "net"))]
-    {
-        let _ = (url, path);
-        Err("unable to fetch URL to path".into())
-    }
+    present(&folder).then_some(folder)
 }
 
-fn ensure_arcgis_geojson(filename: &str, dataset_id: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let path = cache_root().join("arcgis").join(filename);
-    let url = format!("{FAA_ARCGIS_BASE}/{dataset_id}.geojson");
-    fetch_url_to_path(&url, &path)?;
-    Ok(path)
+/// The latest NASR subscription file (downloaded first if none and allowed).
+fn nasr_zip() -> Option<PathBuf> {
+    let folder = airac_data("faa_nasr")?;
+    let latest = NasrFiles::open(&folder).ok().and_then(|files| files.latest().ok());
+    if latest.is_none() && download_allowed() {
+        #[cfg(feature = "net")]
+        return Some(thrust::data::faa::nasr::download_nasr(&folder, NASR_AIRAC).expect("unable to download NASR"));
+    }
+    latest
 }
 
-fn ensure_nasr_zip() -> Result<PathBuf, Box<dyn std::error::Error>> {
-    if let Ok(explicit) = env::var("FAA_NASR_ZIP") {
-        let p = PathBuf::from(explicit);
-        if p.exists() && p.metadata()?.len() > 0 {
-            return Ok(p);
-        }
-    }
-
-    let nasr_root = cache_root().join("nasr");
-    if nasr_root.exists() {
-        let mut named_files = Vec::new();
-        for entry in fs::read_dir(&nasr_root)? {
-            let entry = match entry {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|v| v.to_str()) else {
-                continue;
-            };
-            if name.starts_with("28DaySubscription_Effective_")
-                && name.ends_with(".zip")
-                && path.metadata().map(|m| m.len() > 0).unwrap_or(false)
-            {
-                named_files.push(path);
-            }
-        }
-        named_files.sort();
-        if let Some(path) = named_files.pop() {
-            return Ok(path);
-        }
-    }
-
-    if let Ok(code) = env::var("FAA_NASR_AIRAC") {
-        if !code.is_empty() {
-            if let Ok(date) = effective_date_from_airac_code(&code) {
-                let expected = nasr_root.join(format!("28DaySubscription_Effective_{}.zip", date.format("%Y-%m-%d")));
-                if expected.exists() && expected.metadata()?.len() > 0 {
-                    return Ok(expected);
-                }
-            }
-        }
-    }
-
-    let mut candidates = Vec::new();
-    if let Ok(code) = env::var("FAA_NASR_AIRAC") {
-        if !code.is_empty() {
-            candidates.push(code);
-        }
-    }
-    for year in [26_i32, 25_i32, 24_i32] {
-        let yy = year.rem_euclid(100);
-        for cycle in (1..=13).rev() {
-            candidates.push(format!("{yy:02}{cycle:02}"));
-        }
-    }
-
-    #[cfg(feature = "net")]
-    {
-        let client = Client::builder()
-            .redirect(reqwest::redirect::Policy::limited(10))
-            .user_agent("thrust-tests/0.1")
-            .build()?;
-
-        for code in candidates {
-            let date = match effective_date_from_airac_code(&code) {
-                Ok(d) => d,
-                Err(_) => continue,
-            };
-            let url = format!(
-                "{FAA_NASR_BASE}/28DaySubscription_Effective_{}.zip",
-                date.format("%Y-%m-%d")
-            );
-            let response = client.get(&url).send();
-            if let Ok(resp) = response {
-                if resp.status().is_success() {
-                    let target = nasr_root.join(format!("28DaySubscription_Effective_{}.zip", date.format("%Y-%m-%d")));
-                    if let Some(parent) = target.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    fs::write(&target, resp.bytes()?)?;
-                    return Ok(target);
-                }
-            }
-        }
-
-        Err("unable to prepare NASR zip for tests".into())
-    }
-
-    #[cfg(not(feature = "net"))]
-    {
-        let _ = candidates;
-        Err("unable to prepare NASR zip for tests".into())
-    }
+fn read_features(path: &Path) -> Vec<Value> {
+    let payload: Value =
+        serde_json::from_str(&fs::read_to_string(path).expect("unable to read json")).expect("invalid json");
+    payload
+        .get("features")
+        .and_then(Value::as_array)
+        .cloned()
+        .expect("missing features")
 }
 
 #[test]
 fn eurocontrol_entities_are_resolvable_when_paths_are_set() {
-    maybe_load_dotenv();
-    let aixm_path = match env::var("THRUST_AIXM_PATH") {
-        Ok(v) => PathBuf::from(v),
-        Err(_) => return,
+    let Some(aixm_path) = airac_data("eurocontrol_aixm").map(|p| p.join(format!("AIRAC_{EUROCONTROL_AIRAC}"))) else {
+        return;
     };
     if !aixm_path.exists() {
         return;
@@ -236,8 +134,7 @@ fn eurocontrol_entities_are_resolvable_when_paths_are_set() {
     let routes = ResolvedRoute::lookup("UM605", &db);
     assert!(!routes.is_empty(), "missing AIXM route UM605");
 
-    if let Ok(ddr_raw) = env::var("THRUST_DDR_PATH") {
-        let ddr_path = PathBuf::from(ddr_raw);
+    if let Some(ddr_path) = airac_data("eurocontrol_ddr").map(|p| p.join(DDR_FILE)) {
         if ddr_path.exists() {
             let ddr_navpoints = parse_navpoints_path(&ddr_path).expect("unable to parse DDR navpoints");
             let ddr_routes = parse_routes_path(&ddr_path).expect("unable to parse DDR routes");
@@ -255,31 +152,10 @@ fn eurocontrol_entities_are_resolvable_when_paths_are_set() {
 
 #[test]
 fn faa_arcgis_entities_are_present() {
-    maybe_load_dotenv();
-    if !cfg!(feature = "net") {
-        let root = cache_root().join("arcgis");
-        let required = [
-            "faa_airports.json",
-            "faa_designated_points.json",
-            "faa_navaid_components.json",
-            "faa_ats_routes.json",
-        ];
-        let missing = required
-            .iter()
-            .any(|name| root.join(name).metadata().map(|m| m.len() == 0).unwrap_or(true));
-        if missing {
-            return;
-        }
-    }
-
-    let airports_path = ensure_arcgis_geojson("faa_airports.json", FAA_ARCGIS_AIRPORTS_DATASET)
-        .expect("unable to fetch FAA airports geojson");
-    let airports_json = fs::read_to_string(airports_path).expect("unable to read FAA airports json");
-    let payload: Value = serde_json::from_str(&airports_json).expect("invalid FAA airports json");
-    let features = payload
-        .get("features")
-        .and_then(Value::as_array)
-        .expect("FAA airports missing features");
+    let Some(root) = arcgis_folder() else {
+        return;
+    };
+    let features = read_features(&root.join("faa_airports.json"));
     let airport_codes = features
         .iter()
         .filter_map(|f| f.get("properties"))
@@ -291,17 +167,7 @@ fn faa_arcgis_entities_are_present() {
         assert!(airport_codes.contains(code), "missing FAA airport {code}");
     }
 
-    let designated_points_path =
-        ensure_arcgis_geojson("faa_designated_points.json", FAA_ARCGIS_DESIGNATED_POINTS_DATASET)
-            .expect("unable to fetch FAA designated points");
-    let designated_points_payload: Value = serde_json::from_str(
-        &fs::read_to_string(designated_points_path).expect("unable to read FAA designated points json"),
-    )
-    .expect("invalid FAA designated points json");
-    let designated_points = designated_points_payload
-        .get("features")
-        .and_then(Value::as_array)
-        .expect("FAA designated points missing features");
+    let designated_points = read_features(&root.join("faa_designated_points.json"));
     assert!(
         designated_points
             .iter()
@@ -310,15 +176,7 @@ fn faa_arcgis_entities_are_present() {
         "missing FAA fix BASYE"
     );
 
-    let navaids_path = ensure_arcgis_geojson("faa_navaid_components.json", FAA_ARCGIS_NAVAID_COMPONENTS_DATASET)
-        .expect("unable to fetch FAA navaid components");
-    let navaids_payload: Value =
-        serde_json::from_str(&fs::read_to_string(navaids_path).expect("unable to read FAA navaids json"))
-            .expect("invalid FAA navaids json");
-    let navaids = navaids_payload
-        .get("features")
-        .and_then(Value::as_array)
-        .expect("FAA navaids missing features");
+    let navaids = read_features(&root.join("faa_navaid_components.json"));
     assert!(
         navaids
             .iter()
@@ -338,15 +196,7 @@ fn faa_arcgis_entities_are_present() {
         "missing FAA navaid BAF with expected name"
     );
 
-    let routes_path = ensure_arcgis_geojson("faa_ats_routes.json", FAA_ARCGIS_ATS_ROUTES_DATASET)
-        .expect("unable to fetch FAA ATS routes");
-    let routes_payload: Value =
-        serde_json::from_str(&fs::read_to_string(routes_path).expect("unable to read FAA routes json"))
-            .expect("invalid FAA routes json");
-    let routes = routes_payload
-        .get("features")
-        .and_then(Value::as_array)
-        .expect("FAA routes missing features");
+    let routes = read_features(&root.join("faa_ats_routes.json"));
     assert!(
         routes
             .iter()
@@ -358,11 +208,9 @@ fn faa_arcgis_entities_are_present() {
 
 #[test]
 fn faa_nasr_entities_are_present() {
-    maybe_load_dotenv();
-    if !cfg!(feature = "net") && ensure_nasr_zip().is_err() {
+    let Some(nasr_zip) = nasr_zip() else {
         return;
-    }
-    let nasr_zip = ensure_nasr_zip().expect("unable to fetch NASR zip");
+    };
     let bytes = fs::read(nasr_zip).expect("unable to read NASR zip bytes");
     let parsed = parse_field15_data_from_nasr_bytes(&bytes).expect("unable to parse NASR field15 data");
 

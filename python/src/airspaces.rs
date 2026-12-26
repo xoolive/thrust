@@ -1,16 +1,18 @@
 use pyo3::{exceptions::PyOSError, prelude::*, types::PyDict};
-use serde_json::Value;
 use std::path::PathBuf;
-use thrust::data::core::aixm::airspace::{parse_airspaces, Airspace, AirspaceVolume};
-use thrust::data::eurocontrol::ddr::airspaces::{parse_fra_layers_path, parse_sector_layers_path, DdrSectorLayer};
-use thrust::data::faa::arcgis::{
-    parse_faa_airspace_boundary, parse_faa_class_airspace, parse_faa_prohibited_airspace, parse_faa_route_airspace,
-    parse_faa_special_use_airspace, FaaFeature,
-};
+use thrust::data::aiploader::Edition;
+use thrust::data::eurocontrol::ddr::records::DdrFiles;
+use thrust::data::faa::arcgis::{arcgis_features_to_airspaces, features_values, read_faa_arcgis_folder};
 use thrust::data::faa::nasr::parse_airspaces_from_nasr_bytes;
+use thrust::data::records::{self, aixm_airspaces, edition_airspaces};
 
+/// A volume of an airspace: its limits in flight levels (`None`: the
+/// ground for `lower`, unlimited for `upper`), its polygon as (longitude,
+/// latitude); or for an airspace defined by a point only (model flying,
+/// parachuting… in France), no polygon but its `point` (longitude,
+/// latitude), with a `radius` in metres when published.
 #[pyclass(get_all)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AirspaceRecord {
     designator: String,
     name: Option<String>,
@@ -19,6 +21,8 @@ pub struct AirspaceRecord {
     upper: Option<f64>,
     coordinates: Vec<(f64, f64)>,
     source: String,
+    point: Option<(f64, f64)>,
+    radius: Option<f64>,
 }
 
 #[pymethods]
@@ -40,111 +44,118 @@ impl AirspaceRecord {
         if let Some(upper) = self.upper {
             d.set_item("upper", upper)?;
         }
+        if let Some(point) = self.point {
+            d.set_item("point", point)?;
+        }
+        if let Some(radius) = self.radius {
+            d.set_item("radius", radius)?;
+        }
         Ok(d.into())
     }
 }
 
-type Volume = (Vec<(f64, f64)>, Option<f64>, Option<f64>);
-
-/// The volumes of an airspace with a boundary, its own or those of the
-/// airspaces it refers to (with the limits of the referring volume when it
-/// has some, as for a horizontal projection), in flight levels.
-fn compose_volumes(id: &str, parsed: &std::collections::HashMap<String, Airspace>, depth: usize) -> Vec<Volume> {
-    let Some(airspace) = parsed.get(id) else {
-        return vec![];
-    };
-    if depth > 8 {
-        return vec![];
-    }
-    let mut volumes = vec![];
-    for volume in &airspace.volumes {
-        let lower = AirspaceVolume::flight_level(volume.lower_limit.as_deref(), volume.lower_limit_uom.as_deref());
-        let upper = AirspaceVolume::flight_level(volume.upper_limit.as_deref(), volume.upper_limit_uom.as_deref());
-        if volume.polygon.len() >= 3 {
-            volumes.push((volume.polygon.clone(), lower, upper));
-        } else if let Some(component) = &volume.component_airspace {
-            let own = volume.lower_limit.is_some() || volume.upper_limit.is_some();
-            for (polygon, l, u) in compose_volumes(component, parsed, depth + 1) {
-                volumes.push(if own { (polygon, lower, upper) } else { (polygon, l, u) });
-            }
+impl From<records::AirspaceRecord> for AirspaceRecord {
+    fn from(a: records::AirspaceRecord) -> Self {
+        AirspaceRecord {
+            designator: a.designator,
+            name: a.name,
+            type_: a.type_,
+            lower: a.lower,
+            upper: a.upper,
+            coordinates: a.coordinates,
+            source: a.source,
+            point: a.point,
+            radius: a.radius,
         }
     }
-    volumes
 }
 
+/// The records, with the id of their airspace (`SIV TOULOUSE` in
+/// aiploader, the `mid` of the SIA; the elementary sector of a collapsed
+/// sector of DDR), to look them up by designator, or by id when it is not
+/// the elementary sector of a collapsed sector.
+fn with_ids(airspaces: Vec<records::AirspaceRecord>) -> Vec<(String, AirspaceRecord)> {
+    airspaces
+        .into_iter()
+        .map(|a| {
+            let id = if a.source == "eurocontrol_ddr" {
+                a.designator.clone()
+            } else {
+                a.id.clone().unwrap_or_else(|| a.designator.clone())
+            };
+            (id, a.into())
+        })
+        .collect()
+}
+
+/// The volumes of the airspaces of this designator, or of this id.
+fn resolve_volumes(airspaces: &[(String, AirspaceRecord)], designator: &str) -> Vec<AirspaceRecord> {
+    let key = designator.to_uppercase();
+    airspaces
+        .iter()
+        .filter(|(id, a)| a.designator.to_uppercase() == key || id.to_uppercase() == key)
+        .map(|(_, a)| a.clone())
+        .collect()
+}
+
+fn os_error(e: impl std::fmt::Display) -> PyErr {
+    PyOSError::new_err(e.to_string())
+}
+
+macro_rules! airspace_methods {
+    ($name:ident, { $($constructor:tt)* }) => {
+        #[pymethods]
+        impl $name {
+            $($constructor)*
+
+            /// The volumes, one record each.
+            fn list_airspaces(&self) -> Vec<AirspaceRecord> {
+                self.airspaces.iter().map(|(_, a)| a.clone()).collect()
+            }
+
+            /// The volumes of the airspaces of this designator (or id).
+            fn resolve_airspace(&self, designator: String) -> Vec<AirspaceRecord> {
+                resolve_volumes(&self.airspaces, &designator)
+            }
+        }
+    };
+}
+
+/// The airspaces of AIXM 5.1 data (see `AixmAirportsSource`): the volumes
+/// with a boundary of the airspaces with a designator (the airspaces of
+/// EUROCONTROL, LFBBCTA, are made of others), with limits in flight levels.
 #[pyclass]
 pub struct AixmAirspacesSource {
-    airspaces: Vec<AirspaceRecord>,
+    airspaces: Vec<(String, AirspaceRecord)>,
 }
 
-#[pymethods]
-impl AixmAirspacesSource {
-    /// The airspaces of AIXM data (see `AixmAirportsSource`), with limits
-    /// in flight levels.
+airspace_methods!(AixmAirspacesSource, {
     #[new]
     #[pyo3(signature = (path, when=None))]
-    fn new(path: PathBuf, when: Option<chrono::DateTime<chrono::Utc>>) -> PyResult<Self> {
-        let source = crate::aixm::open_source(&path, when)?;
-        let parsed = parse_airspaces(source.as_ref()).map_err(|e| PyOSError::new_err(e.to_string()))?;
-
-        // the airspaces of EUROCONTROL (LFBBCTA, LFBB) are made of others
-        // (their volumes refer to the parts they are made of, with their
-        // own limits or those of the parts): the volumes with a boundary,
-        // found through these references
-        let mut airspaces = Vec::new();
-        for (id, airspace) in &parsed {
-            let Some(designator) = airspace.designator.clone() else {
-                continue; // the parts, only seen through the others
-            };
-            for (polygon, lower, upper) in compose_volumes(id, &parsed, 0) {
-                airspaces.push(AirspaceRecord {
-                    designator: designator.clone(),
-                    name: airspace.name.clone(),
-                    type_: airspace.type_.clone(),
-                    lower,
-                    upper,
-                    coordinates: polygon.iter().map(|(lat, lon)| (*lon, *lat)).collect(),
-                    source: source.label().to_string(),
-                });
-            }
-        }
-
-        Ok(Self { airspaces })
+    fn new(path: PathBuf, when: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        let source = crate::aixm::open_source(&path, crate::airac::when_arg(when)?)?;
+        Ok(Self {
+            airspaces: with_ids(aixm_airspaces(source.as_ref()).map_err(os_error)?),
+        })
     }
+});
 
-    fn list_airspaces(&self) -> Vec<AirspaceRecord> {
-        self.airspaces.clone()
-    }
-
-    fn resolve_airspace(&self, designator: String) -> Vec<AirspaceRecord> {
-        let key = designator.to_uppercase();
-        self.airspaces
-            .iter()
-            .filter(|a| a.designator.to_uppercase() == key)
-            .cloned()
-            .collect()
-    }
-}
-
-#[pyclass]
-pub struct DdrAirspacesSource {
-    airspaces: Vec<AirspaceRecord>,
-}
-
+/// The free route airspaces of AIXM 5.1 data (FRA in the designator, name
+/// or type), in effect at `when` for a folder of cycles.
 #[pyclass]
 pub struct AixmFraAirspacesSource {
-    airspaces: Vec<AirspaceRecord>,
+    airspaces: Vec<(String, AirspaceRecord)>,
 }
 
-#[pymethods]
-impl AixmFraAirspacesSource {
+airspace_methods!(AixmFraAirspacesSource, {
     #[new]
-    fn new(path: PathBuf) -> PyResult<Self> {
-        let base = AixmAirspacesSource::new(path, None)?;
+    #[pyo3(signature = (path, when=None))]
+    fn new(path: PathBuf, when: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        let base = AixmAirspacesSource::new(path, when)?;
         let airspaces = base
             .airspaces
             .into_iter()
-            .filter(|a| {
+            .filter(|(_, a)| {
                 let d = a.designator.to_uppercase();
                 let n = a.name.clone().unwrap_or_default().to_uppercase();
                 let t = a.type_.clone().unwrap_or_default().to_uppercase();
@@ -153,316 +164,139 @@ impl AixmFraAirspacesSource {
             .collect();
         Ok(Self { airspaces })
     }
+});
 
-    fn list_airspaces(&self) -> Vec<AirspaceRecord> {
-        self.airspaces.clone()
-    }
-
-    fn resolve_airspace(&self, designator: String) -> Vec<AirspaceRecord> {
-        let key = designator.to_uppercase();
-        self.airspaces
-            .iter()
-            .filter(|a| a.designator.to_uppercase() == key)
-            .cloned()
-            .collect()
-    }
+/// The sectors of a DDR data set (a folder or a zip archive): the
+/// elementary sectors (`.are`, `.sls`; type `SECTOR`, named after their
+/// polygon), and the collapsed sectors of the `.spc` file (`LFBBRL`,
+/// `EDYYUTAX`: their name and type, the layers of the elementary sectors
+/// they are made of).
+#[pyclass]
+pub struct DdrAirspacesSource {
+    airspaces: Vec<(String, AirspaceRecord)>,
 }
 
+airspace_methods!(DdrAirspacesSource, {
+    #[new]
+    fn new(path: PathBuf) -> PyResult<Self> {
+        let files = DdrFiles::from_path(&path).map_err(os_error)?;
+        Ok(Self {
+            airspaces: with_ids(files.sectors().map_err(os_error)?),
+        })
+    }
+});
+
+/// The free route areas of a DDR data set (type `FRA`).
 #[pyclass]
 pub struct DdrFraAirspacesSource {
-    airspaces: Vec<AirspaceRecord>,
+    airspaces: Vec<(String, AirspaceRecord)>,
 }
 
-#[pymethods]
-impl DdrFraAirspacesSource {
+airspace_methods!(DdrFraAirspacesSource, {
     #[new]
     fn new(path: PathBuf) -> PyResult<Self> {
-        let layers = parse_fra_layers_path(path).map_err(|e| PyOSError::new_err(e.to_string()))?;
-
-        let airspaces = layers
-            .into_iter()
-            .map(|layer: DdrSectorLayer| AirspaceRecord {
-                designator: layer.designator,
-                name: None,
-                type_: Some("FRA".to_string()),
-                lower: Some(layer.lower),
-                upper: Some(layer.upper),
-                coordinates: layer.coordinates,
-                source: "eurocontrol_ddr".to_string(),
-            })
-            .collect();
-
-        Ok(Self { airspaces })
+        let files = DdrFiles::from_path(&path).map_err(os_error)?;
+        Ok(Self {
+            airspaces: with_ids(files.free_route_areas().map_err(os_error)?),
+        })
     }
+});
 
-    fn list_airspaces(&self) -> Vec<AirspaceRecord> {
-        self.airspaces.clone()
-    }
-
-    fn resolve_airspace(&self, designator: String) -> Vec<AirspaceRecord> {
-        let key = designator.to_uppercase();
-        self.airspaces
-            .iter()
-            .filter(|a| a.designator.to_uppercase() == key)
-            .cloned()
-            .collect()
-    }
-}
-
-#[pymethods]
-impl DdrAirspacesSource {
-    #[new]
-    fn new(path: PathBuf) -> PyResult<Self> {
-        let layers = parse_sector_layers_path(path).map_err(|e| PyOSError::new_err(e.to_string()))?;
-
-        let airspaces = layers
-            .into_iter()
-            .map(|layer: DdrSectorLayer| AirspaceRecord {
-                designator: layer.designator,
-                name: None,
-                type_: None,
-                lower: Some(layer.lower),
-                upper: Some(layer.upper),
-                coordinates: layer.coordinates,
-                source: "eurocontrol_ddr".to_string(),
-            })
-            .collect();
-
-        Ok(Self { airspaces })
-    }
-
-    fn list_airspaces(&self) -> Vec<AirspaceRecord> {
-        self.airspaces.clone()
-    }
-
-    fn resolve_airspace(&self, designator: String) -> Vec<AirspaceRecord> {
-        let key = designator.to_uppercase();
-        self.airspaces
-            .iter()
-            .filter(|a| a.designator.to_uppercase() == key)
-            .cloned()
-            .collect()
-    }
-}
-
-fn value_to_f64(v: Option<&Value>) -> Option<f64> {
-    v.and_then(|x| x.as_f64().or_else(|| x.as_i64().map(|n| n as f64)))
-}
-
-fn value_to_string(v: Option<&Value>) -> Option<String> {
-    v.and_then(|x| x.as_str().map(|s| s.to_string()))
-}
-
-fn geometry_to_polygons(geometry: &Value) -> Vec<Vec<(f64, f64)>> {
-    let gtype = geometry.get("type").and_then(|v| v.as_str());
-    let coords = geometry.get("coordinates");
-
-    match (gtype, coords) {
-        (Some("Polygon"), Some(c)) => c
-            .as_array()
-            .and_then(|rings| rings.first().cloned())
-            .and_then(|ring| ring.as_array().cloned())
-            .map(|ring| {
-                ring.into_iter()
-                    .filter_map(|pt| {
-                        let arr = pt.as_array()?;
-                        if arr.len() < 2 {
-                            return None;
-                        }
-                        let lon = arr[0].as_f64()?;
-                        let lat = arr[1].as_f64()?;
-                        Some((lon, lat))
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .into_iter()
-            .collect(),
-        (Some("MultiPolygon"), Some(c)) => c
-            .as_array()
-            .map(|polys| {
-                polys
-                    .iter()
-                    .filter_map(|poly| {
-                        let ring = poly.as_array()?.first()?.as_array()?;
-                        Some(
-                            ring.iter()
-                                .filter_map(|pt| {
-                                    let arr = pt.as_array()?;
-                                    if arr.len() < 2 {
-                                        return None;
-                                    }
-                                    let lon = arr[0].as_f64()?;
-                                    let lat = arr[1].as_f64()?;
-                                    Some((lon, lat))
-                                })
-                                .collect::<Vec<_>>(),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default(),
-        _ => vec![],
-    }
-}
-
-fn features_to_airspaces(features: Vec<FaaFeature>) -> Vec<AirspaceRecord> {
-    let mut out = Vec::new();
-    for feature in features {
-        let properties = feature.properties;
-        let polygons = geometry_to_polygons(&feature.geometry);
-        if polygons.is_empty() {
-            continue;
-        }
-
-        let designator = value_to_string(properties.get("IDENT"))
-            .or_else(|| value_to_string(properties.get("NAME")))
-            .unwrap_or_else(|| "UNKNOWN".to_string());
-        let name = value_to_string(properties.get("NAME"));
-        let type_ = value_to_string(properties.get("TYPE_CODE"));
-        let lower =
-            value_to_f64(properties.get("LOWER_VAL")).map(|v| if (v + 9998.0).abs() < f64::EPSILON { 0.0 } else { v });
-        let upper = value_to_f64(properties.get("UPPER_VAL")).map(|v| {
-            if (v + 9998.0).abs() < f64::EPSILON {
-                f64::INFINITY
-            } else {
-                v
-            }
-        });
-
-        for polygon in polygons {
-            if polygon.len() < 3 {
-                continue;
-            }
-            out.push(AirspaceRecord {
-                designator: designator.clone(),
-                name: name.clone(),
-                type_: type_.clone(),
-                lower,
-                upper,
-                coordinates: polygon,
-                source: "faa_arcgis".to_string(),
-            });
-        }
-    }
-    out
-}
-
-#[pyclass]
-pub struct FaaAirspacesSource {
-    airspaces: Vec<AirspaceRecord>,
-}
-
+/// The airspaces of a NASR subscription file (polygons of 3 points or more).
 #[pyclass]
 pub struct NasrAirspacesSource {
-    airspaces: Vec<AirspaceRecord>,
+    airspaces: Vec<(String, AirspaceRecord)>,
 }
 
-#[pymethods]
-impl NasrAirspacesSource {
+airspace_methods!(NasrAirspacesSource, {
     #[new]
     fn new(path: PathBuf) -> PyResult<Self> {
-        let bytes = std::fs::read(path).map_err(|e| PyOSError::new_err(e.to_string()))?;
-        let parsed = parse_airspaces_from_nasr_bytes(&bytes).map_err(|e| PyOSError::new_err(e.to_string()))?;
-
-        let airspaces = parsed
-            .into_iter()
-            .filter(|a| a.coordinates.len() >= 3)
-            .map(|a| AirspaceRecord {
-                designator: a.designator,
-                name: a.name,
-                type_: a.type_,
-                lower: a.lower,
-                upper: a.upper,
-                coordinates: a.coordinates,
-                source: "faa_nasr".to_string(),
-            })
-            .collect();
-
-        Ok(Self { airspaces })
+        let bytes = std::fs::read(path).map_err(os_error)?;
+        let parsed = parse_airspaces_from_nasr_bytes(&bytes).map_err(os_error)?;
+        Ok(Self {
+            airspaces: with_ids(parsed.into_iter().filter_map(|a| a.record()).collect()),
+        })
     }
+});
 
-    fn list_airspaces(&self) -> Vec<AirspaceRecord> {
-        self.airspaces.clone()
-    }
-
-    fn resolve_airspace(&self, designator: String) -> Vec<AirspaceRecord> {
-        let key = designator.to_uppercase();
-        self.airspaces
-            .iter()
-            .filter(|a| a.designator.to_uppercase() == key)
-            .cloned()
-            .collect()
-    }
+/// The airspaces of the layers of the FAA ArcGIS Open Data platform in a
+/// folder (`faa_class_airspace.json`, `faa_special_use_airspace.json`…).
+#[pyclass]
+pub struct FaaAirspacesSource {
+    airspaces: Vec<(String, AirspaceRecord)>,
 }
 
-#[pymethods]
-impl FaaAirspacesSource {
+airspace_methods!(FaaAirspacesSource, {
     #[new]
-    #[pyo3(signature = (path=None))]
-    fn new(path: Option<PathBuf>) -> PyResult<Self> {
-        let features: Vec<FaaFeature> = if let Some(root) = path {
-            let names = [
-                "faa_airspace_boundary.json",
-                "faa_class_airspace.json",
-                "faa_special_use_airspace.json",
-                "faa_route_airspace.json",
-                "faa_prohibited_airspace.json",
-            ];
-
-            let mut all = Vec::new();
-            for filename in names {
-                let path = root.join(filename);
-                if !path.exists() {
-                    continue;
-                }
-                let file = std::fs::File::open(path).map_err(|e| PyOSError::new_err(e.to_string()))?;
-                let payload: Value = serde_json::from_reader(file).map_err(|e| PyOSError::new_err(e.to_string()))?;
-                let features = payload
-                    .get("features")
-                    .and_then(|x| x.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .map(|feature| FaaFeature {
-                                properties: feature.get("properties").cloned().unwrap_or(Value::Null),
-                                geometry: feature.get("geometry").cloned().unwrap_or(Value::Null),
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                all.extend(features);
-            }
-            all
-        } else {
-            let mut all = Vec::new();
-            all.extend(parse_faa_airspace_boundary().map_err(|e| PyOSError::new_err(e.to_string()))?);
-            all.extend(parse_faa_class_airspace().map_err(|e| PyOSError::new_err(e.to_string()))?);
-            all.extend(parse_faa_special_use_airspace().map_err(|e| PyOSError::new_err(e.to_string()))?);
-            all.extend(parse_faa_route_airspace().map_err(|e| PyOSError::new_err(e.to_string()))?);
-            all.extend(parse_faa_prohibited_airspace().map_err(|e| PyOSError::new_err(e.to_string()))?);
-            all
-        };
-
-        let airspaces = features_to_airspaces(features);
-        Ok(Self { airspaces })
+    fn new(path: PathBuf) -> PyResult<Self> {
+        let data = read_faa_arcgis_folder(&path).map_err(os_error)?;
+        let features: Vec<_> = [
+            &data.airspace_boundary,
+            &data.class_airspace,
+            &data.special_use_airspace,
+            &data.route_airspace,
+            &data.prohibited_airspace,
+        ]
+        .into_iter()
+        .flat_map(|f| features_values(f))
+        .collect();
+        Ok(Self {
+            airspaces: with_ids(arcgis_features_to_airspaces(&features)),
+        })
     }
+});
 
-    fn list_airspaces(&self) -> Vec<AirspaceRecord> {
-        self.airspaces.clone()
-    }
-
-    fn resolve_airspace(&self, designator: String) -> Vec<AirspaceRecord> {
-        let key = designator.to_uppercase();
-        self.airspaces
-            .iter()
-            .filter(|a| a.designator.to_uppercase() == key)
-            .cloned()
-            .collect()
-    }
+/// The airspaces of the archives of aiploader in a folder
+/// (`<root>/<country>/<date>.tar.zst`), in effect at `when` (a datetime, a
+/// date or a string; now if None): one record per volume.
+#[pyclass]
+pub struct AiploaderAirspacesSource {
+    airspaces: Vec<(String, AirspaceRecord)>,
 }
+
+airspace_methods!(AiploaderAirspacesSource, {
+    #[new]
+    #[pyo3(signature = (root, when=None, country=None))]
+    fn new(root: PathBuf, when: Option<&Bound<'_, PyAny>>, country: Option<String>) -> PyResult<Self> {
+        let when = crate::airac::when_arg(when)?;
+        let editions = thrust::data::aiploader::airspaces_at(&root, when, country.as_deref()).map_err(os_error)?;
+        let editions: Vec<&Edition> = editions.iter().collect();
+        Ok(Self {
+            airspaces: with_ids(
+                editions
+                    .iter()
+                    .flat_map(|e| edition_airspaces(e, "aiploader"))
+                    .collect(),
+            ),
+        })
+    }
+});
+
+/// The airspaces of an export of the SIA (France): `path` is the zip file,
+/// or a folder of exports (the one in effect at `when`, the latest one if
+/// None). One record per volume; the airspaces defined by a point only have
+/// their `point` and no polygon.
+#[pyclass]
+pub struct SiaFranceAirspacesSource {
+    airspaces: Vec<(String, AirspaceRecord)>,
+}
+
+airspace_methods!(SiaFranceAirspacesSource, {
+    #[new]
+    #[pyo3(signature = (path, when=None))]
+    fn new(path: PathBuf, when: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        let edition = crate::aixm::sia_france_edition(&path, crate::airac::when_arg(when)?)?;
+        Ok(Self {
+            airspaces: with_ids(edition_airspaces(&edition, thrust::data::sia_france::LABEL)),
+        })
+    }
+});
 
 pub fn init(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     let m = PyModule::new(py, "airspaces")?;
     m.add_class::<AirspaceRecord>()?;
+    m.add_class::<AiploaderAirspacesSource>()?;
+    m.add_class::<SiaFranceAirspacesSource>()?;
     m.add_class::<AixmAirspacesSource>()?;
     m.add_class::<AixmFraAirspacesSource>()?;
     m.add_class::<DdrAirspacesSource>()?;
