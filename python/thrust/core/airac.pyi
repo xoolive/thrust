@@ -39,7 +39,9 @@ class _AirportRecord:
     name: str | None
     kind: str | None
     """``airport``, ``heliport``, ``airport_heliport``, ``landing_site``;
-    ``seaplane_base``, ``gliderport``, ``ultralight``, ``balloonport`` (FAA)"""
+    ``seaplane_base``, ``gliderport``, ``ultralight``, ``balloonport`` (FAA);
+    ``other`` (EUROCONTROL location indicators outside its area, such as
+    cities)"""
     country: str | None
     source: str
 

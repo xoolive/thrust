@@ -22,19 +22,22 @@ pub struct AirportRecord {
     pub region: Option<String>,
     pub source: String,
     /// What it is, when the source says: `airport`, `heliport` (AIXM `HP`),
-    /// `airport_heliport` (`AH`, both) or `landing_site` (`LS`).
+    /// `airport_heliport` (`AH`, both), `landing_site` (`LS`) or `other`
+    /// (`OTHER`: the location indicators of EUROCONTROL outside its area,
+    /// cities among them: ZBBB BEIJING CITY, ZGCS CHANGSHA/DATUOPU).
     #[serde(default)]
     pub kind: Option<String>,
 }
 
 /// The kind of an AIXM `AirportHeliport` (`codeAirportHeliport`): `AD`
-/// airport, `HP` heliport, `AH` both, `LS` landing site.
+/// airport, `HP` heliport, `AH` both, `LS` landing site, `OTHER` other.
 pub fn airport_kind(code: &str) -> Option<String> {
     match code.trim() {
         "AD" => Some("airport"),
         "HP" => Some("heliport"),
         "AH" => Some("airport_heliport"),
         "LS" => Some("landing_site"),
+        "OTHER" => Some("other"),
         _ => None,
     }
     .map(str::to_string)
@@ -76,9 +79,27 @@ pub fn parse_aixm_dataset(source: &dyn AixmSource) -> Result<AixmDataset, Thrust
             return Err(ThrustError::MissingField(format!("missing AIXM features '{feature}'")));
         }
     }
-    let airports = parse_aixm_airports(source)?;
-    let (designated_points, designated_points_by_id) = parse_aixm_designated_points(source)?;
-    let (mut navaids, navaids_by_id) = parse_aixm_navaids(source)?;
+    // the airports, the designated points and the navaids side by side
+    #[cfg(not(target_arch = "wasm32"))]
+    let (airports, points, navaids) = std::thread::scope(|scope| {
+        let airports = scope.spawn(|| parse_aixm_airports(source));
+        let navaids = scope.spawn(|| parse_aixm_navaids(source));
+        let points = parse_aixm_designated_points(source);
+        (
+            airports.join().expect("airports thread"),
+            points,
+            navaids.join().expect("navaids thread"),
+        )
+    });
+    #[cfg(target_arch = "wasm32")]
+    let (airports, points, navaids) = (
+        parse_aixm_airports(source),
+        parse_aixm_designated_points(source),
+        parse_aixm_navaids(source),
+    );
+    let airports = airports?;
+    let (designated_points, designated_points_by_id) = points?;
+    let (mut navaids, navaids_by_id) = navaids?;
 
     navaids.extend(designated_points);
     let mut point_refs = designated_points_by_id;
@@ -118,7 +139,14 @@ fn parse_aixm_airports(source: &dyn AixmSource) -> Result<Vec<AirportRecord>, Th
                 match node.name {
                     QName("aixm:locationIndicatorICAO") => icao = read_text(&mut reader, node.name)?,
                     QName("aixm:designatorIATA") => iata = Some(read_text(&mut reader, node.name)?),
-                    QName("aixm:name") => name = read_text(&mut reader, node.name)?,
+                    // the airport's name, not the one of the city it serves
+                    // after it (DAAG: ALGER / HOUARI BOUMEDIENE, then ALGER)
+                    QName("aixm:name") => {
+                        let text = read_text(&mut reader, node.name)?;
+                        if name.is_empty() {
+                            name = text;
+                        }
+                    }
                     QName("aixm:type") => kind = airport_kind(&read_text(&mut reader, node.name)?),
                     QName("aixm:ElevatedPoint") => {
                         while let Ok(pos) =
@@ -745,6 +773,37 @@ mod tests {
 
     fn at(position: &str) -> String {
         format!("<aixm:location><aixm:ElevatedPoint><gml:pos>{position}</gml:pos></aixm:ElevatedPoint></aixm:location>")
+    }
+
+    /// The name of the airport, not of the city it serves; the kind of the
+    /// location indicators of cities.
+    #[test]
+    fn airports_named_and_typed() {
+        let airport = |id: &str, content: &str| member("AirportHeliport", id, content);
+        let text = format!(
+            "<m:message>{}{}</m:message>",
+            airport(
+                "1",
+                &format!(
+                    "<aixm:name>ALGER / HOUARI BOUMEDIENE</aixm:name><aixm:locationIndicatorICAO>DAAG</aixm:locationIndicatorICAO>\
+                     <aixm:type>AD</aixm:type><aixm:servedCity><aixm:City><aixm:name>ALGER</aixm:name></aixm:City></aixm:servedCity>{}",
+                    at("36.69 3.21")
+                )
+            ),
+            airport(
+                "2",
+                &format!(
+                    "<aixm:name>BEIJING CITY</aixm:name><aixm:locationIndicatorICAO>ZBBB</aixm:locationIndicatorICAO>\
+                     <aixm:type>OTHER</aixm:type>{}",
+                    at("39.92 116.43")
+                )
+            ),
+        );
+        let source = Documents(HashMap::from([("AirportHeliport", text)]));
+        let airports = parse_aixm_airports(&source).unwrap();
+        assert_eq!(airports[0].name.as_deref(), Some("ALGER / HOUARI BOUMEDIENE"));
+        assert_eq!(airports[0].kind.as_deref(), Some("airport"));
+        assert_eq!(airports[1].kind.as_deref(), Some("other"));
     }
 
     #[test]

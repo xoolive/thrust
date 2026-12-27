@@ -170,13 +170,15 @@ pub fn read_faa_arcgis_file<P: AsRef<std::path::Path>>(folder: P, name: &str) ->
     let path = folder.join(name);
     if compressed.exists() {
         let file = std::io::BufReader::new(std::fs::File::open(&compressed)?);
-        let decoder = ruzstd::decoding::StreamingDecoder::new(file)
+        let mut decoder = ruzstd::decoding::StreamingDecoder::new(file)
             .map_err(|e| ThrustError::from(format!("{}: {e}", compressed.display())))?;
-        Ok(Some(serde_json::from_reader(std::io::BufReader::new(decoder))?))
+        // decompressed whole, then parsed: serde_json is much slower
+        // through a reader
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut decoder, &mut bytes)?;
+        Ok(Some(serde_json::from_slice(&bytes)?))
     } else if path.exists() {
-        Ok(Some(serde_json::from_reader(std::io::BufReader::new(
-            std::fs::File::open(path)?,
-        ))?))
+        Ok(Some(serde_json::from_slice(&std::fs::read(path)?)?))
     } else {
         Ok(None)
     }

@@ -261,17 +261,40 @@ pub fn aixm_airspaces(source: &dyn AixmSource) -> Result<Vec<AirspaceRecord>, Th
 /// of the VOR, DME, NDB, TACAN features when the source has them), ATS
 /// routes, and airspaces when the source has them.
 pub fn aixm_records(source: &dyn AixmSource) -> Result<Records, ThrustError> {
-    let dataset = crate::data::core::aixm51::dataset::parse_aixm_dataset(source)?;
-    let airspaces = if source.has("Airspace") {
-        aixm_airspaces(source)?
-    } else {
-        Vec::new()
+    let airspaces = || {
+        if source.has("Airspace") {
+            aixm_airspaces(source)
+        } else {
+            Ok(Vec::new())
+        }
     };
-    let procedures = if source.has("StandardInstrumentDeparture") || source.has("StandardInstrumentArrival") {
-        crate::data::eurocontrol::database::AirwayDatabase::procedures_of(source)?
-    } else {
-        Vec::new()
+    let procedures = || {
+        if source.has("StandardInstrumentDeparture") || source.has("StandardInstrumentArrival") {
+            crate::data::eurocontrol::database::AirwayDatabase::procedures_of(source)
+        } else {
+            Ok(Vec::new())
+        }
     };
+    // the points and routes, the airspaces and the procedures side by
+    // side: about a second and a half each for EUROCONTROL
+    #[cfg(not(target_arch = "wasm32"))]
+    let (dataset, airspaces, procedures) = std::thread::scope(|scope| {
+        let airspaces = scope.spawn(airspaces);
+        let procedures = scope.spawn(procedures);
+        let dataset = crate::data::core::aixm51::dataset::parse_aixm_dataset(source);
+        (
+            dataset,
+            airspaces.join().expect("airspaces thread"),
+            procedures.join().expect("procedures thread"),
+        )
+    });
+    #[cfg(target_arch = "wasm32")]
+    let (dataset, airspaces, procedures) = (
+        crate::data::core::aixm51::dataset::parse_aixm_dataset(source),
+        airspaces(),
+        procedures(),
+    );
+    let (dataset, airspaces, procedures) = (dataset?, airspaces?, procedures?);
     Ok(Records {
         airports: dataset.airports,
         navaids: dataset.navaids,

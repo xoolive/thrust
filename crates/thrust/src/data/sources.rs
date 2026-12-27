@@ -505,6 +505,10 @@ pub fn merge_airports(airports: Vec<AirportRecord>) -> Vec<AirportRecord> {
 }
 
 /// Where the AIRAC data of each provider is, and the data read so far.
+/// The records of a data set, once read, behind the lock held while it is
+/// read.
+type RecordsSlot = Arc<Mutex<Option<Arc<Records>>>>;
+
 #[derive(Debug, Default)]
 pub struct AiracSources {
     eurocontrol: Option<PathBuf>,
@@ -524,8 +528,10 @@ pub struct AiracSources {
     read: Mutex<HashMap<String, Arc<AirwayDatabase>>>,
     /// The merged databases, by the keys of their data sets.
     merged: Mutex<HashMap<Vec<String>, Arc<AirwayDatabase>>>,
-    /// The records of the data sets read, by the same keys.
-    records: Mutex<HashMap<String, Arc<Records>>>,
+    /// The records of the data sets read, by the same keys: a slot each,
+    /// held while it is read, so that a data set asked from two threads at
+    /// once is read once.
+    records: Mutex<HashMap<String, RecordsSlot>>,
     /// The data of X-Plane read, by path (for the procedures, read by
     /// airport).
     xplane_read: Mutex<HashMap<PathBuf, Arc<XPlaneNavdata>>>,
@@ -835,7 +841,9 @@ impl AiracSources {
         when: Option<DateTime<Utc>>,
     ) -> Result<Arc<Records>, ThrustError> {
         let key = key(source);
-        if let Some(found) = self.records.lock().expect("lock").get(&key) {
+        let slot = self.records.lock().expect("lock").entry(key).or_default().clone();
+        let mut slot = slot.lock().expect("lock");
+        if let Some(found) = slot.as_ref() {
             return Ok(found.clone());
         }
         let path = source.path.as_path();
@@ -866,17 +874,22 @@ impl AiracSources {
             "faa_cifp" => crate::data::faa::cifp::Cifp::open(path)?.records(),
             EUROCONTROL_DDR => DdrFiles::from_path(path)?.records()?,
             "faa_arcgis" => {
-                use crate::data::faa::arcgis::{features_values, parse_arcgis_features, read_faa_arcgis_folder};
-                let data = read_faa_arcgis_folder(path)?;
-                let features: Vec<_> = [
-                    &data.airports,
-                    &data.ats_routes,
-                    &data.designated_points,
-                    &data.navaid_components,
-                ]
-                .into_iter()
-                .flat_map(|f| features_values(f))
-                .collect();
+                use crate::data::faa::arcgis::{
+                    features_values, geojson_features, parse_arcgis_features, read_faa_arcgis_file,
+                };
+                // the layers of points and routes only, not the airspaces
+                // (the class airspaces alone: 116 MB compressed)
+                let mut features = Vec::new();
+                for name in [
+                    "faa_airports.json",
+                    "faa_ats_routes.json",
+                    "faa_designated_points.json",
+                    "faa_navaid_components.json",
+                ] {
+                    if let Some(payload) = read_faa_arcgis_file(path, name)? {
+                        features.extend(features_values(&geojson_features(&payload)));
+                    }
+                }
                 let dataset = parse_arcgis_features(&features);
                 Records {
                     airports: dataset.airports,
@@ -889,16 +902,27 @@ impl AiracSources {
             label => return Err(ThrustError::InvalidData(format!("unknown source {label}"))),
         };
         let records = Arc::new(records);
-        self.records.lock().expect("lock").insert(key, records.clone());
+        *slot = Some(records.clone());
         Ok(records)
     }
 
     /// The records of every data set selected for a date.
     fn all_records(&self, when: Option<DateTime<Utc>>) -> Result<Vec<Arc<Records>>, ThrustError> {
-        self.select(when)?
-            .iter()
-            .map(|source| self.records_of(source, when))
-            .collect()
+        let selected = self.select(when)?;
+        // each data set on its own thread: they are independent (seconds
+        // each for EUROCONTROL, the FAA layers, X-Plane)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = selected
+                    .iter()
+                    .map(|source| scope.spawn(move || self.records_of(source, when)))
+                    .collect();
+                handles.into_iter().map(|h| h.join().expect("records thread")).collect()
+            })
+        }
+        #[cfg(target_arch = "wasm32")]
+        selected.iter().map(|source| self.records_of(source, when)).collect()
     }
 
     /// The navigation points of the providers for a date, merged (see
@@ -912,6 +936,30 @@ impl AiracSources {
             .flat_map(|r| r.navaids.iter().cloned())
             .collect();
         Ok(merge_navpoints(points))
+    }
+
+    /// The flight information regions of the EUROCONTROL AIXM data for a
+    /// date (worldwide: Gander, Shanwick, Oakland Oceanic), one record per
+    /// volume, to name the place of a point at sea. Reads all the
+    /// airspaces of the cycle (seconds): keep the result.
+    pub fn firs(&self, when: Option<DateTime<Utc>>) -> Result<Vec<crate::data::records::AirspaceRecord>, ThrustError> {
+        let Some(path) = &self.eurocontrol else {
+            return Ok(Vec::new());
+        };
+        let is_fir =
+            |a: &crate::data::records::AirspaceRecord| a.type_.as_deref() == Some("FIR") && a.coordinates.len() >= 3;
+        // the airspaces of the records when the cycle is among them (read
+        // once for the navaids and the airports)
+        if let Some(source) = self.select(when)?.into_iter().find(|s| s.label == "eurocontrol_aixm") {
+            let records = self.records_of(&source, when)?;
+            return Ok(records.airspaces.iter().filter(|a| is_fir(a)).cloned().collect());
+        }
+        let cycle = eurocontrol_cycle(path, None, when)?;
+        let source = crate::data::eurocontrol::aixm::EurocontrolAixm::new(&cycle.path);
+        Ok(crate::data::records::aixm_airspaces(&source)?
+            .into_iter()
+            .filter(is_fir)
+            .collect())
     }
 
     /// The points of the providers for a date whose code starts with

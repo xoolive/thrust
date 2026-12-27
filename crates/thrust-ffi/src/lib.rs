@@ -134,6 +134,17 @@ impl Segment {
 /// A navaid (VOR, DME, TACAN, NDB, ILS…), merged from the providers: the
 /// record of the best source (the official ones first), completed by the
 /// others (X-Plane completes the frequency, the elevation and the range).
+/// A volume of a flight information region: its boundary.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct Fir {
+    /// `CZQX`.
+    pub designator: String,
+    /// `GANDER FLIGHT INFORMATION REGION`.
+    pub name: Option<String>,
+    pub latitudes: Vec<f64>,
+    pub longitudes: Vec<f64>,
+}
+
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct Navaid {
     /// The code to look the navaid up with (`CGN`).
@@ -439,6 +450,22 @@ impl Resolver {
             .into_iter()
             .filter(|p| p.kind == "navaid")
             .map(Navaid::from)
+            .collect())
+    }
+
+    /// The flight information regions of the EUROCONTROL AIXM data of the
+    /// cycle in effect at a date (seconds since 1970, UTC), or of the latest
+    /// one, one per volume: the place of a point at sea (Gander, Shanwick).
+    pub fn firs(&self, when: Option<f64>) -> Result<Vec<Fir>, ThrustError> {
+        let firs = self.sources.read().expect("lock").firs(date(when))?;
+        Ok(firs
+            .into_iter()
+            .map(|a| Fir {
+                designator: a.designator,
+                name: a.name,
+                latitudes: a.coordinates.iter().map(|c| c.1).collect(),
+                longitudes: a.coordinates.iter().map(|c| c.0).collect(),
+            })
             .collect())
     }
 

@@ -54,6 +54,7 @@ def test_open_aixm_exclude_and_kind() -> None:
         "heliport",
         "airport_heliport",
         "landing_site",
+        "other",
     }
 
 

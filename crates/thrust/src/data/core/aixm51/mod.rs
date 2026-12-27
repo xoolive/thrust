@@ -61,7 +61,7 @@ pub fn open(
 
 /// A provider of AIXM documents: the XML documents holding the baseline
 /// features of each type (e.g. "Route", "RouteSegment").
-pub trait AixmSource {
+pub trait AixmSource: Sync {
     /// Whether the source holds features of a type.
     fn has(&self, feature: &str) -> bool;
 

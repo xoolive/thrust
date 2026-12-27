@@ -18,7 +18,8 @@ pub struct AirportRecord {
     name: Option<String>,
     /// `airport`, `heliport`, `airport_heliport`, `landing_site` (AIXM), or
     /// `seaplane_base`, `gliderport`, `ultralight`, `balloonport` (FAA
-    /// ArcGIS), when the source says it
+    /// ArcGIS), or `other` (EUROCONTROL location indicators outside its
+    /// area, such as cities), when the source says it
     kind: Option<String>,
     country: Option<String>,
     source: String,

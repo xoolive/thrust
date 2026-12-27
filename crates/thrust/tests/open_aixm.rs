@@ -151,3 +151,34 @@ fn points_by_prefix() {
     );
     assert!(points.iter().all(|p| p.code.starts_with("NARA")));
 }
+
+/// The flight information regions of EUROCONTROL, worldwide: HOIST, at sea
+/// off Labrador, in Gander.
+#[test]
+fn firs_at_sea() {
+    let _ = dotenv();
+    let Some(root) = env::var("AIRAC_DATA").ok().filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let mut sources = AiracSources::new();
+    sources.set_eurocontrol(PathBuf::from(root).join("eurocontrol_aixm"));
+    let firs = sources.firs(None).unwrap();
+    let inside = |(lon, lat): (f64, f64), poly: &[(f64, f64)]| {
+        let mut c = false;
+        let mut j = poly.len() - 1;
+        for i in 0..poly.len() {
+            let ((xi, yi), (xj, yj)) = (poly[i], poly[j]);
+            if (yi > lat) != (yj > lat) && lon < (xj - xi) * (lat - yi) / (yj - yi) + xi {
+                c = !c;
+            }
+            j = i;
+        }
+        c
+    };
+    let hoist: Vec<&str> = firs
+        .iter()
+        .filter(|f| inside((-57.0, 55.0333), &f.coordinates))
+        .map(|f| f.designator.as_str())
+        .collect();
+    assert_eq!(hoist, ["CZQX"]);
+}
