@@ -446,8 +446,16 @@ pub fn merge_navpoints(points: Vec<NavpointRecord>) -> Vec<NavpointRecord> {
 /// the same code, within [`AIRPORT_WITHIN_KM`]), the first one, with its
 /// position, its missing fields (name, IATA code, region) completed by the
 /// others.
+/// The point of the fictive aerodromes of the French AIP, "only used for
+/// AFS" (LFPJ, LFFF, LFMM…: 44°59'23"N 8°32'23"W, at sea), which aiploader
+/// copies without the description that tells them.
+pub fn is_fictive_afs(latitude: f64, longitude: f64) -> bool {
+    (latitude - 44.98972).abs() < 0.001 && (longitude + 8.53972).abs() < 0.001
+}
+
 pub fn merge_airports(airports: Vec<AirportRecord>) -> Vec<AirportRecord> {
     let mut airports = airports;
+    airports.retain(|a| !is_fictive_afs(a.latitude, a.longitude));
     airports.sort_by_key(|a| !is_official(&a.source));
     let key = |a: &AirportRecord| a.icao.clone().unwrap_or_else(|| a.code.clone()).trim().to_uppercase();
     let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
@@ -559,8 +567,8 @@ impl AiracSources {
     /// The DDR data sets of EUROCONTROL (environment files: navigation
     /// points, routes, airports, sectors): an archive, or a folder of
     /// archives named after their cycle (`ENV_PostOPS_AIRAC_2111_….zip`).
-    /// Before the AIXM data of EUROCONTROL, when these lack the cycle and
-    /// the DDR data have it; after them otherwise.
+    /// Read for their own cycle only, when the AIXM data of EUROCONTROL
+    /// lack it, and then before them (or without AIXM data).
     pub fn set_eurocontrol_ddr(&mut self, path: impl Into<PathBuf>) {
         self.eurocontrol_ddr = Some(path.into());
         self.clear();
@@ -656,16 +664,13 @@ impl AiracSources {
             .map(|path| eurocontrol_cycle(path, None, when))
             .transpose()?;
         let ddr = self.eurocontrol_ddr.as_ref().and_then(|path| ddr_data_set(path, when));
-        // the data of the cycle first: the DDR data in 2019, before the
-        // first AIXM data
-        let ddr_first = ddr.as_ref().is_some_and(|d| d.exact) && aixm.as_ref().is_none_or(|a| !a.exact);
-        if ddr_first {
-            selected.extend(ddr.clone());
-        }
+        // The DDR data only for their own cycle (2019, before the first AIXM
+        // data), then before the AIXM data; or without AIXM data. Not
+        // otherwise: those of 2021 would bring today the aerodromes gone
+        // since (LILS, without a name).
+        let ddr = ddr.filter(|d| aixm.as_ref().is_none_or(|a| d.exact && !a.exact));
+        selected.extend(ddr);
         selected.extend(aixm);
-        if !ddr_first {
-            selected.extend(ddr);
-        }
         if let Some(path) = &self.eaipchina {
             selected.push(eaipchina_archive(path, when)?);
         }
@@ -909,6 +914,26 @@ impl AiracSources {
         Ok(merge_navpoints(points))
     }
 
+    /// The points of the providers for a date whose code starts with
+    /// `prefix` (upper case), merged (see [`merge_navpoints`]): fixes and
+    /// navaids, to look one up by its first letters.
+    pub fn navpoints_starting(
+        &self,
+        prefix: &str,
+        when: Option<DateTime<Utc>>,
+    ) -> Result<Vec<NavpointRecord>, ThrustError> {
+        let prefix = prefix.trim().to_uppercase();
+        if prefix.is_empty() {
+            return Ok(Vec::new());
+        }
+        let points = self
+            .all_records(when)?
+            .iter()
+            .flat_map(|r| r.navaids.iter().filter(|p| p.code.starts_with(&prefix)).cloned())
+            .collect();
+        Ok(merge_navpoints(points))
+    }
+
     /// The airports of the providers for a date, merged (see
     /// [`merge_airports`]).
     pub fn airports(&self, when: Option<DateTime<Utc>>) -> Result<Vec<AirportRecord>, ThrustError> {
@@ -1095,6 +1120,10 @@ mod tests {
         assert_eq!(lfbo.name.as_deref(), Some("TOULOUSE BLAGNAC"));
         assert_eq!(lfbo.iata.as_deref(), Some("TLS"));
         assert_eq!(merged[1].name.as_deref(), Some("ELSEWHERE"));
+        // the fictive aerodromes of the French AIP, as aiploader has them
+        let mut taverny = airport("aiploader", "LFPJ", Some("TAVERNY"), None, 44.9897222);
+        taverny.longitude = -8.5397239;
+        assert!(merge_airports(vec![taverny]).is_empty());
     }
 
     #[test]

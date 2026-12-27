@@ -9,8 +9,9 @@ pub struct AirportRecord {
     pub iata: Option<String>,
     pub icao: Option<String>,
     pub name: Option<String>,
-    /// `airport`, `heliport`, `airport_heliport` or `landing_site`, when the
-    /// source says it
+    /// `airport`, `heliport`, `airport_heliport`, `landing_site` (AIXM), or
+    /// `seaplane_base`, `gliderport`, `ultralight`, `balloonport` (FAA
+    /// ArcGIS), when the source says it
     pub kind: Option<String>,
     pub latitude: f64,
     pub longitude: f64,

@@ -99,6 +99,9 @@ pub struct Airport {
     /// [`crate::data::core::aixm51::dataset::AirportRecord::kind`]).
     #[serde(default)]
     pub kind: Option<String>,
+    /// The AIXM type, as aiploader writes it: `AD`, `HP`, `LS`.
+    #[serde(default, rename = "type")]
+    pub r#type: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -815,6 +815,7 @@ impl Aixm45 {
                 kind: a
                     .text("codeType")
                     .and_then(crate::data::core::aixm51::dataset::airport_kind),
+                r#type: None,
             });
         }
         let mut points = Points::default();

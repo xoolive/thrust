@@ -327,6 +327,25 @@ pub fn parse_arcgis_features(features: &[Value]) -> ArcgisDataset {
     }
 }
 
+#[cfg(test)]
+mod airports_tests {
+    use super::*;
+
+    #[test]
+    fn airports_layer_only() {
+        let features = vec![
+            serde_json::json!({"properties": {"IDENT": "AK38", "NAME": "Providence Hospital", "SERVCITY": "Anchorage",
+                "TYPE_CODE": "HP", "LATITUDE": 61.19, "LONGITUDE": -149.82}}),
+            serde_json::json!({"properties": {"IDENT": "BOOCH", "TYPE_CODE": "RPT",
+                "LATITUDE": 40.24, "LONGITUDE": -75.27}}),
+        ];
+        let airports = arcgis_features_to_airports(&features);
+        assert_eq!(airports.len(), 1);
+        assert_eq!(airports[0].code, "AK38");
+        assert_eq!(airports[0].kind.as_deref(), Some("heliport"));
+    }
+}
+
 fn value_to_f64(v: Option<&Value>) -> Option<f64> {
     v.and_then(|x| x.as_f64().or_else(|| x.as_i64().map(|n| n as f64)))
 }
@@ -599,11 +618,31 @@ fn arcgis_features_to_navpoints(features: &[Value]) -> (Vec<ArcgisNavpointRecord
     (fixes, navaids)
 }
 
+/// The kind of an airport of the FAA (`TYPE_CODE`): AD, HP, SP (seaplane
+/// base), GL (gliderport), UL (ultralight), BP (balloonport).
+fn airport_kind(code: Option<&str>) -> Option<String> {
+    let kind = match code? {
+        "AD" => "airport",
+        "HP" => "heliport",
+        "SP" => "seaplane_base",
+        "GL" => "gliderport",
+        "UL" => "ultralight",
+        "BP" => "balloonport",
+        _ => return None,
+    };
+    Some(kind.to_string())
+}
+
 fn arcgis_features_to_airports(features: &[Value]) -> Vec<ArcgisAirportRecord> {
     let mut airports = Vec::new();
 
     for feature in features {
         let props = feature.get("properties").unwrap_or(&Value::Null);
+        // the features of the airports layer only: the designated points
+        // (BOOCH) and the navaids have an IDENT and coordinates too
+        if props.get("SERVCITY").is_none() && props.get("ICAO_ID").is_none() {
+            continue;
+        }
         let ident = value_to_string(props.get("IDENT")).unwrap_or_default().to_uppercase();
         let icao = value_to_string(props.get("ICAO_ID")).map(|x| x.to_uppercase());
         if ident.is_empty() && icao.is_none() {
@@ -635,7 +674,7 @@ fn arcgis_features_to_airports(features: &[Value]) -> Vec<ArcgisAirportRecord> {
             longitude,
             region: value_to_string(props.get("STATE")).or_else(|| value_to_string(props.get("US_AREA"))),
             source: "faa_arcgis".to_string(),
-            kind: None,
+            kind: airport_kind(value_to_string(props.get("TYPE_CODE")).as_deref()),
         });
     }
 

@@ -442,6 +442,22 @@ impl Resolver {
             .collect())
     }
 
+    /// The fixes (designated points) of the providers in effect at a date,
+    /// or of the latest data, whose code starts with `prefix` (`NARA`:
+    /// NARAK), merged: one per point.
+    pub fn fixes(&self, prefix: String, when: Option<f64>) -> Result<Vec<Navaid>, ThrustError> {
+        let points = self
+            .sources
+            .read()
+            .expect("lock")
+            .navpoints_starting(&prefix, date(when))?;
+        Ok(points
+            .into_iter()
+            .filter(|p| p.kind == "fix")
+            .map(Navaid::from)
+            .collect())
+    }
+
     /// The airports of the providers in effect at a date, or of the latest
     /// data, merged.
     pub fn airports(&self, when: Option<f64>) -> Result<Vec<Airport>, ThrustError> {

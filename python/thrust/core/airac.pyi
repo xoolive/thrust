@@ -38,7 +38,8 @@ class _AirportRecord:
     icao: str | None
     name: str | None
     kind: str | None
-    """``airport``, ``heliport``, ``airport_heliport`` or ``landing_site``"""
+    """``airport``, ``heliport``, ``airport_heliport``, ``landing_site``;
+    ``seaplane_base``, ``gliderport``, ``ultralight``, ``balloonport`` (FAA)"""
     country: str | None
     source: str
 
@@ -91,6 +92,11 @@ class AiracSources:
     def select(self, when: _When = None) -> list[SelectedSource]: ...
     def database(self, when: _When = None) -> AiracDatabase: ...
     def navaids(self, when: _When = None) -> list[_NavpointRecord]: ...
+    def navpoints_starting(
+        self, prefix: str, when: _When = None
+    ) -> list[_NavpointRecord]:
+        """The fixes and navaids whose code starts with ``prefix``, merged."""
+        ...
     def airports(self, when: _When = None) -> list[_AirportRecord]: ...
     def procedures(
         self, when: _When = None, airport: None | str = None

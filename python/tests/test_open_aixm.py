@@ -67,3 +67,10 @@ def test_eurocontrol_ddr_source() -> None:
     sources = AiracSources(eurocontrol_ddr=ddr)
     (selected,) = sources.select("2019-03-10")
     assert (selected["label"], selected["airac"]) == ("eurocontrol_ddr", "1903")
+
+
+def test_open_aixm_navpoints_starting() -> None:
+    sources = AiracSources(open_aixm=open_aixm())
+    points = sources.navpoints_starting("big")
+    assert points and all(p.code.startswith("BIG") for p in points)
+    assert sources.navpoints_starting("") == []

@@ -107,6 +107,9 @@ fn ddr_data_sets() {
         .map(|s| s.label)
         .collect();
     assert_eq!(labels, ["eurocontrol_ddr", "eurocontrol_aixm"]);
+    // today: the AIXM data only, not the DDR data of 2021
+    let labels: Vec<String> = sources.select(None).unwrap().into_iter().map(|s| s.label).collect();
+    assert_eq!(labels, ["eurocontrol_aixm"]);
     let airports = sources.airports(Some(march)).unwrap();
     assert!(airports.iter().any(|a| a.code == "LFBO"), "{} airports", airports.len());
     let navaids = sources.navaids(Some(march)).unwrap();
@@ -128,4 +131,23 @@ fn heliports() {
     let kind = |code: &str| airports.iter().find(|a| a.code == code).and_then(|a| a.kind.clone());
     assert_eq!(kind("LSHV").as_deref(), Some("heliport"));
     assert_eq!(kind("LFBO").as_deref(), Some("airport"));
+}
+
+/// The points of a code's first letters: NARAK, a fix of EUROCONTROL.
+#[test]
+fn points_by_prefix() {
+    let Some(path) = open_aixm()
+        .map(|p| p.with_file_name("eurocontrol_aixm"))
+        .filter(|p| p.is_dir())
+    else {
+        return;
+    };
+    let mut sources = AiracSources::new();
+    sources.set_eurocontrol(&path);
+    let points = sources.navpoints_starting("nara", None).unwrap();
+    assert!(
+        points.iter().any(|p| p.code == "NARAK" && p.kind == "fix"),
+        "{points:?}"
+    );
+    assert!(points.iter().all(|p| p.code.starts_with("NARA")));
 }

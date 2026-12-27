@@ -125,6 +125,15 @@ impl AiracSources {
         Ok(records(self.0.navaids(when).map_err(os_error)?))
     }
 
+    /// The navigation points (fixes and navaids) of the providers at a
+    /// date whose code starts with `prefix` (case ignored), merged: to look
+    /// one up by its first letters.
+    #[pyo3(signature = (prefix, when=None))]
+    fn navpoints_starting(&self, prefix: &str, when: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<NavpointRecord>> {
+        let when = crate::airac::when_arg(when)?;
+        Ok(records(self.0.navpoints_starting(prefix, when).map_err(os_error)?))
+    }
+
     /// The airports of the providers at a date, merged: one per ICAO code
     /// and place, the official position first, its missing fields completed
     /// by the other sources.

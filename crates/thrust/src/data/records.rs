@@ -129,7 +129,12 @@ pub fn edition_records(editions: &[&Edition], source: &str) -> Records {
                 longitude: airport.longitude,
                 region: Some(country.to_string()).filter(|c| !c.is_empty()),
                 source: source.to_string(),
-                kind: airport.kind.clone(),
+                kind: airport.kind.clone().or_else(|| {
+                    airport
+                        .r#type
+                        .as_deref()
+                        .and_then(crate::data::core::aixm51::dataset::airport_kind)
+                }),
             });
         }
 
