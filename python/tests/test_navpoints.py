@@ -17,12 +17,22 @@ from thrust.navpoints import (
     frequency_channel,
 )
 
+#: The AIXM data of France and China, now under ``other_aixm``.
+_MOVED = {"sia_france": "other_aixm/france", "eaipchina": "other_aixm/china"}
+
+
+def _moved(root: Path, source: str) -> Path:
+    """The folder of a source in ``root``, under ``other_aixm`` when moved
+    there, else under its former name."""
+    new = root / _MOVED.get(source, source)
+    return new if new.exists() else root / source
+
 
 def _airac_data(source: str) -> Path:
     root = os.getenv("AIRAC_DATA")
     if not root:
         pytest.skip("AIRAC_DATA is not set")
-    path = Path(root).expanduser() / source
+    path = _moved(Path(root).expanduser(), source)
     if not path.exists():
         pytest.skip(f"no {path}")
     return path

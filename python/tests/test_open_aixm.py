@@ -35,3 +35,35 @@ def test_open_aixm_sources() -> None:
     assert sources.airports()
     # no procedures in these data sets: none, without error
     assert sources.procedures() == []
+
+
+def test_open_aixm_exclude_and_kind() -> None:
+    root = open_aixm()
+    sources = AiracSources(open_aixm=root)
+    countries = {Path(s["path"]).parent.name for s in sources.select()}
+    excluded = sorted(countries)[0]
+    sources.exclude_countries("open_aixm", [excluded])
+    left = {Path(s["path"]).parent.name for s in sources.select()}
+    assert left == countries - {excluded}
+    sources.exclude_countries("open_aixm", [])
+    assert {Path(s["path"]).parent.name for s in sources.select()} == countries
+    kinds = {a.kind for a in sources.airports()}
+    assert "airport" in kinds and kinds <= {
+        None,
+        "airport",
+        "heliport",
+        "airport_heliport",
+        "landing_site",
+    }
+
+
+def test_eurocontrol_ddr_source() -> None:
+    root = os.getenv("AIRAC_DATA")
+    if not root:
+        pytest.skip("AIRAC_DATA is not set")
+    ddr = Path(root).expanduser() / "eurocontrol_ddr"
+    if not any(ddr.glob("*AIRAC 1903*.zip")):
+        pytest.skip(f"no DDR data set of 1903 in {ddr}")
+    sources = AiracSources(eurocontrol_ddr=ddr)
+    (selected,) = sources.select("2019-03-10")
+    assert (selected["label"], selected["airac"]) == ("eurocontrol_ddr", "1903")

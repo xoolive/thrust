@@ -40,6 +40,35 @@ pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
+/// Downloads the NASR subscription file of an AIRAC cycle (`2613`) into a
+/// folder, under its official name; a file already there is kept. Its path.
+#[uniffi::export]
+pub fn download_nasr(folder: String, airac: String) -> Result<String, ThrustError> {
+    Ok(thrust::data::faa::nasr::download_nasr(folder, &airac)?
+        .display()
+        .to_string())
+}
+
+/// Downloads the archive of the CIFP of an AIRAC cycle into a folder (a
+/// file already there is kept): an error for a cycle not yet published.
+/// Its path.
+#[uniffi::export]
+pub fn download_cifp(folder: String, airac: String) -> Result<String, ThrustError> {
+    Ok(thrust::data::faa::cifp::download_cifp(folder, &airac)?
+        .display()
+        .to_string())
+}
+
+/// Downloads the layers of the open data portal of the FAA (ArcGIS) into a
+/// folder, replacing those there. Their paths.
+#[uniffi::export]
+pub fn download_faa_arcgis(folder: String) -> Result<Vec<String>, ThrustError> {
+    Ok(thrust::data::faa::arcgis::download_faa_arcgis(folder)?
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect())
+}
+
 /// A point of a route.
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct Point {
@@ -179,6 +208,9 @@ pub struct Airport {
     pub longitude: f64,
     pub region: Option<String>,
     pub source: String,
+    /// `airport`, `heliport`, `airport_heliport`, `landing_site`, when the
+    /// source says (AIXM).
+    pub kind: Option<String>,
 }
 
 impl From<AirportRecord> for Airport {
@@ -192,6 +224,7 @@ impl From<AirportRecord> for Airport {
             longitude: record.longitude,
             region: record.region,
             source: record.source,
+            kind: record.kind,
         }
     }
 }
@@ -345,6 +378,13 @@ impl Resolver {
     /// routes found nowhere else.
     pub fn xplane(&self, path: String) {
         self.sources.write().expect("lock").set_xplane(path);
+    }
+
+    /// The DDR data sets of EUROCONTROL: an archive, or a folder of
+    /// archives named after their cycle (`ENV_PostOPS_AIRAC_2111_….zip`).
+    /// Read before the AIXM data of EUROCONTROL when these lack the cycle.
+    pub fn eurocontrol_ddr(&self, path: String) {
+        self.sources.write().expect("lock").set_eurocontrol_ddr(path);
     }
 
     /// The AIXM 5.1 data sets some countries publish, in the layout of

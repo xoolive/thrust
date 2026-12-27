@@ -164,7 +164,12 @@ awy?: string,
  */
 cifp?: { [key in string]: string }, };
 
-export type AirportRecord = { code: string, iata?: string, icao?: string, name?: string, latitude: number, longitude: number, region?: string, source: string, };
+export type AirportRecord = { code: string, iata?: string, icao?: string, name?: string,
+/**
+ * `airport`, `heliport`, `airport_heliport` or `landing_site`, when the
+ * source says it
+ */
+kind?: string, latitude: number, longitude: number, region?: string, source: string, };
 
 export type NavpointRecord = { code: string, identifier: string,
 /**

@@ -635,6 +635,7 @@ fn arcgis_features_to_airports(features: &[Value]) -> Vec<ArcgisAirportRecord> {
             longitude,
             region: value_to_string(props.get("STATE")).or_else(|| value_to_string(props.get("US_AREA"))),
             source: "faa_arcgis".to_string(),
+            kind: None,
         });
     }
 

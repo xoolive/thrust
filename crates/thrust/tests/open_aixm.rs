@@ -70,3 +70,62 @@ fn excluded_countries() {
         );
     }
 }
+
+/// The DDR data sets of EUROCONTROL (`eurocontrol_ddr`, next to
+/// `open_aixm`): the cycle of the date, before the AIXM data then.
+#[test]
+fn ddr_data_sets() {
+    use chrono::TimeZone;
+    use thrust::data::sources::ddr_data_set;
+    let Some(path) = open_aixm()
+        .map(|p| p.with_file_name("eurocontrol_ddr"))
+        .filter(|p| p.is_dir())
+    else {
+        return;
+    };
+    let march = chrono::Utc.with_ymd_and_hms(2019, 3, 10, 12, 0, 0).unwrap();
+    let selected = ddr_data_set(&path, Some(march)).expect("a DDR data set");
+    assert_eq!(selected.airac.as_deref(), Some("1903"));
+    assert!(selected.exact);
+    // 1905: itself, or 1904 (not exact) while an archive of archives
+    // (`….7z.zip`), left aside
+    let may = chrono::Utc.with_ymd_and_hms(2019, 5, 10, 12, 0, 0).unwrap();
+    let selected = ddr_data_set(&path, Some(may)).expect("a DDR data set");
+    match selected.airac.as_deref() {
+        Some("1905") => assert!(selected.exact),
+        Some("1904") => assert!(!selected.exact),
+        other => panic!("{other:?}"),
+    }
+
+    let mut sources = AiracSources::new();
+    sources.set_eurocontrol(path.with_file_name("eurocontrol_aixm"));
+    sources.set_eurocontrol_ddr(&path);
+    let labels: Vec<String> = sources
+        .select(Some(march))
+        .unwrap()
+        .into_iter()
+        .map(|s| s.label)
+        .collect();
+    assert_eq!(labels, ["eurocontrol_ddr", "eurocontrol_aixm"]);
+    let airports = sources.airports(Some(march)).unwrap();
+    assert!(airports.iter().any(|a| a.code == "LFBO"), "{} airports", airports.len());
+    let navaids = sources.navaids(Some(march)).unwrap();
+    assert!(navaids.iter().any(|n| n.code == "TOU" && n.source == "eurocontrol_ddr"));
+}
+
+/// The kind of the airports of AIXM: Lausanne CHUV (LSHV) is a heliport.
+#[test]
+fn heliports() {
+    let Some(path) = open_aixm()
+        .map(|p| p.with_file_name("eurocontrol_aixm"))
+        .filter(|p| p.is_dir())
+    else {
+        return;
+    };
+    let mut sources = AiracSources::new();
+    sources.set_eurocontrol(&path);
+    let airports = sources.airports(None).unwrap();
+    let kind = |code: &str| airports.iter().find(|a| a.code == code).and_then(|a| a.kind.clone());
+    assert_eq!(kind("LSHV").as_deref(), Some("heliport"));
+    assert_eq!(kind("LFBO").as_deref(), Some("airport"));
+}

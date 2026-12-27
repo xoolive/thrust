@@ -129,6 +129,7 @@ pub fn edition_records(editions: &[&Edition], source: &str) -> Records {
                 longitude: airport.longitude,
                 region: Some(country.to_string()).filter(|c| !c.is_empty()),
                 source: source.to_string(),
+                kind: airport.kind.clone(),
             });
         }
 

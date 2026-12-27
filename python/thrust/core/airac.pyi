@@ -37,6 +37,8 @@ class _AirportRecord:
     iata: str | None
     icao: str | None
     name: str | None
+    kind: str | None
+    """``airport``, ``heliport``, ``airport_heliport`` or ``landing_site``"""
     country: str | None
     source: str
 
@@ -66,7 +68,8 @@ class AiracSources:
     frequencies), ``airports()``, ``procedures()`` (those of X-Plane with
     an airport only). ``open_aixm`` is a folder of the AIXM data sets some
     countries publish, as those of EUROCONTROL (``<country>/AIRAC_2613/``),
-    the cycle in effect of each country used."""
+    the cycle in effect of each country used; ``eurocontrol_ddr`` the DDR
+    data sets, used before the AIXM ones for a cycle these miss."""
 
     def __init__(
         self,
@@ -80,7 +83,11 @@ class AiracSources:
         faa_arcgis: None | str | Path = None,
         xplane: None | str | Path = None,
         open_aixm: None | str | Path = None,
+        eurocontrol_ddr: None | str | Path = None,
     ) -> None: ...
+    def exclude_countries(self, label: str, countries: list[str]) -> None:
+        """Leave out the countries of ``aiploader`` or ``open_aixm`` by
+        folder name (``china``, ``uk``); an empty list takes them all."""
     def select(self, when: _When = None) -> list[SelectedSource]: ...
     def database(self, when: _When = None) -> AiracDatabase: ...
     def navaids(self, when: _When = None) -> list[_NavpointRecord]: ...

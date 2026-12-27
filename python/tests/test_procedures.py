@@ -23,6 +23,14 @@ def airac_data(*parts: str) -> Path:
     if not root:
         pytest.skip("AIRAC_DATA is not set")
     path = Path(root).joinpath(*parts)
+    moved = {"sia_france": "other_aixm/france", "eaipchina": "other_aixm/china"}
+    if (
+        parts
+        and parts[0] in moved
+        and Path(root, moved[parts[0]], *parts[1:]).exists()
+    ):
+        # now under other_aixm
+        path = Path(root, moved[parts[0]], *parts[1:])
     if not path.exists():
         pytest.skip(f"{path} is missing")
     return path

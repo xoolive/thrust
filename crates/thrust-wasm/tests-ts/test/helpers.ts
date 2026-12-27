@@ -48,7 +48,11 @@ function airacData(source: string): string {
   if (!root) {
     throw new Error("AIRAC_DATA must be set (the folder of the AIRAC data sets)");
   }
-  return join(expandHome(root), source);
+  // the AIXM data of France and China, now under other_aixm, else under
+  // their former names
+  const moved: Record<string, string> = { sia_france: "other_aixm/france", eaipchina: "other_aixm/china" };
+  const path = moved[source] ? join(expandHome(root), moved[source]) : undefined;
+  return path && existsSync(path) ? path : join(expandHome(root), source);
 }
 
 const downloadAllowed = (): boolean => process.env.AIRAC_TEST_DOWNLOAD === "1";

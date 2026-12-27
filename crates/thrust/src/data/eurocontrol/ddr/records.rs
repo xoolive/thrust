@@ -185,6 +185,7 @@ impl DdrFiles {
                 longitude: airport.longitude,
                 region: None,
                 source: LABEL.to_string(),
+                kind: None,
             })
             .collect())
     }

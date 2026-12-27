@@ -9,6 +9,9 @@ pub struct AirportRecord {
     pub iata: Option<String>,
     pub icao: Option<String>,
     pub name: Option<String>,
+    /// `airport`, `heliport`, `airport_heliport` or `landing_site`, when the
+    /// source says it
+    pub kind: Option<String>,
     pub latitude: f64,
     pub longitude: f64,
     pub region: Option<String>,
@@ -164,6 +167,7 @@ impl From<core::AirportRecord> for AirportRecord {
             iata: value.iata,
             icao: value.icao,
             name: value.name,
+            kind: value.kind,
             latitude: value.latitude,
             longitude: value.longitude,
             region: value.region,

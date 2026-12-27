@@ -536,6 +536,7 @@ mod tests {
             iata: Some("TLS".to_string()),
             icao: Some("LFBO".to_string()),
             name: Some("Toulouse Blagnac".to_string()),
+            kind: None,
             latitude: 43.6293,
             longitude: 1.363,
             region: None,

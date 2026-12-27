@@ -24,8 +24,18 @@ fn airac_data(source: &str) -> Option<PathBuf> {
         Some(rest) => PathBuf::from(env::var("HOME").ok()?).join(rest),
         None => PathBuf::from(root),
     };
-    let path = root.join(source);
-    path.exists().then_some(path)
+    // the AIXM data of France and China, now under `other_aixm`, else
+    // under their former names
+    let moved = match source {
+        "sia_france" => Some("other_aixm/france"),
+        "eaipchina" => Some("other_aixm/china"),
+        _ => None,
+    };
+    moved
+        .into_iter()
+        .chain([source])
+        .map(|s| root.join(s))
+        .find(|p| p.exists())
 }
 
 fn find<'a>(points: &'a [NavpointRecord], code: &str, kind: PointType) -> &'a NavpointRecord {

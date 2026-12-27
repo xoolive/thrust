@@ -27,6 +27,7 @@ use crate::data::airac::{airac_code_from_date, day_start, effective_date_from_ai
 use crate::data::eaipchina::{ArchiveMetadata, EaipChinaArchives};
 use crate::data::eurocontrol::aixm::EurocontrolAixm;
 use crate::data::eurocontrol::database::AirwayDatabase;
+use crate::data::eurocontrol::ddr::records::DdrFiles;
 use crate::data::navaid::{completed, is_official, NavpointRecord};
 use crate::data::procedures::ProcedureRecord;
 use crate::data::records::{AirportRecord, Records};
@@ -106,6 +107,65 @@ pub fn eurocontrol_cycle(
     .clone();
     let exact = chosen.0 == wanted;
     Ok(selected(chosen.1, Some(chosen.0), exact))
+}
+
+/// The label of the DDR data sets of EUROCONTROL (see
+/// [`AiracSources::set_eurocontrol_ddr`]).
+pub const EUROCONTROL_DDR: &str = crate::data::eurocontrol::ddr::records::LABEL;
+
+/// The cycle in the name of a DDR data set (`ENV_PostOPS_AIRAC_2111_….zip`,
+/// `ENV PostOPS AIRAC 1903 ….zip`: 2111, 1903).
+pub fn ddr_cycle_of(name: &str) -> Option<String> {
+    let start = name.find("AIRAC")? + "AIRAC".len();
+    let rest = name.get(start..)?;
+    let rest = rest.strip_prefix([' ', '_']).unwrap_or(rest);
+    let cycle = rest.get(..4)?;
+    cycle.chars().all(|c| c.is_ascii_digit()).then(|| cycle.to_string())
+}
+
+/// The DDR data set of EUROCONTROL to read: `path` itself (an archive or a
+/// folder of DDR files), or in a folder of archives named after their cycle
+/// (`ENV_PostOPS_AIRAC_2111_….zip`), the one in effect at `when` (the rule
+/// of [`select`]); for a cycle, the post-operations data before the others.
+/// The archives of archives (`….7z.zip`) are left aside.
+pub fn ddr_data_set(path: &Path, when: Option<DateTime<Utc>>) -> Option<SelectedSource> {
+    let selected = |path: PathBuf, airac: Option<String>, exact: bool| SelectedSource {
+        family: "eurocontrol".to_string(),
+        label: EUROCONTROL_DDR.to_string(),
+        path,
+        airac,
+        exact,
+    };
+    let name = |p: &Path| {
+        p.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default()
+    };
+    let is_ddr = |p: &Path| {
+        let name = name(p);
+        p.is_dir() || (name.to_lowercase().ends_with(".zip") && !name.to_lowercase().contains(".7z"))
+    };
+    if path.is_file() {
+        return Some(selected(path.to_path_buf(), ddr_cycle_of(&name(path)), true));
+    }
+    let mut sets: Vec<(String, bool, PathBuf)> = std::fs::read_dir(path)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| is_ddr(p))
+        .filter_map(|p| ddr_cycle_of(&name(&p)).map(|cycle| (cycle, !name(&p).contains("PostOPS"), p)))
+        .collect();
+    if sets.is_empty() {
+        return None;
+    }
+    sets.sort();
+    sets.dedup_by(|a, b| a.0 == b.0); // the first of a cycle: PostOPS
+    let chosen = select(&sets, when, |(cycle, _, _)| {
+        effective_date_from_airac_code(cycle).ok().map(day_start)
+    })?;
+    let (cycle, _, path) = chosen.entry.clone();
+    // exact: the cycle of the date itself
+    let exact = when.is_none_or(|t| airac_code_from_date(t.date_naive()) == cycle);
+    Some(selected(path, Some(cycle), exact))
 }
 
 /// The archive of the AIP data set of China to read: `path` itself, or in a
@@ -421,6 +481,9 @@ pub fn merge_airports(airports: Vec<AirportRecord>) -> Vec<AirportRecord> {
                     if m.icao.is_none() {
                         m.icao = airport.icao.clone();
                     }
+                    if m.kind.is_none() {
+                        m.kind = airport.kind.clone();
+                    }
                     if m.region.is_none() {
                         m.region = airport.region.clone();
                     }
@@ -445,6 +508,7 @@ pub struct AiracSources {
     arcgis: Option<PathBuf>,
     xplane: Option<PathBuf>,
     open_aixm: Option<PathBuf>,
+    eurocontrol_ddr: Option<PathBuf>,
     /// The countries left aside, by label (`aiploader`, `open_aixm`): the
     /// names of their folders.
     excluded: HashMap<String, BTreeSet<String>>,
@@ -469,8 +533,9 @@ fn key(source: &SelectedSource) -> String {
 
 /// The labels of the data sets merged into the routes of
 /// [`AiracSources::database`].
-const ROUTE_LABELS: [&str; 7] = [
+const ROUTE_LABELS: [&str; 8] = [
     "eurocontrol_aixm",
+    EUROCONTROL_DDR,
     "open_aixm",
     "eaipchina_aixm",
     "aiploader",
@@ -488,6 +553,16 @@ impl AiracSources {
     /// such folders (`AIRAC_2612`), one per cycle.
     pub fn set_eurocontrol(&mut self, path: impl Into<PathBuf>) {
         self.eurocontrol = Some(path.into());
+        self.clear();
+    }
+
+    /// The DDR data sets of EUROCONTROL (environment files: navigation
+    /// points, routes, airports, sectors): an archive, or a folder of
+    /// archives named after their cycle (`ENV_PostOPS_AIRAC_2111_….zip`).
+    /// Before the AIXM data of EUROCONTROL, when these lack the cycle and
+    /// the DDR data have it; after them otherwise.
+    pub fn set_eurocontrol_ddr(&mut self, path: impl Into<PathBuf>) {
+        self.eurocontrol_ddr = Some(path.into());
         self.clear();
     }
 
@@ -575,8 +650,21 @@ impl AiracSources {
     /// official sources first, X-Plane last.
     pub fn select(&self, when: Option<DateTime<Utc>>) -> Result<Vec<SelectedSource>, ThrustError> {
         let mut selected = Vec::new();
-        if let Some(path) = &self.eurocontrol {
-            selected.push(eurocontrol_cycle(path, None, when)?);
+        let aixm = self
+            .eurocontrol
+            .as_ref()
+            .map(|path| eurocontrol_cycle(path, None, when))
+            .transpose()?;
+        let ddr = self.eurocontrol_ddr.as_ref().and_then(|path| ddr_data_set(path, when));
+        // the data of the cycle first: the DDR data in 2019, before the
+        // first AIXM data
+        let ddr_first = ddr.as_ref().is_some_and(|d| d.exact) && aixm.as_ref().is_none_or(|a| !a.exact);
+        if ddr_first {
+            selected.extend(ddr.clone());
+        }
+        selected.extend(aixm);
+        if !ddr_first {
+            selected.extend(ddr);
         }
         if let Some(path) = &self.eaipchina {
             selected.push(eaipchina_archive(path, when)?);
@@ -660,6 +748,10 @@ impl AiracSources {
                         "faa_nasr" => AirwayDatabase::from_nasr(&source.path)?,
                         "sia_france" => AirwayDatabase::from_sia_france(&source.path, None)?,
                         "faa_cifp" => AirwayDatabase::from_cifp(&source.path, None)?,
+                        EUROCONTROL_DDR => AirwayDatabase::from_records(
+                            DdrFiles::from_path(&source.path)?.records()?,
+                            &format!("{EUROCONTROL_DDR}/{}", source.airac.as_deref().unwrap_or("")),
+                        ),
                         OPEN_AIXM => {
                             AirwayDatabase::from_source(&EurocontrolAixm::with_label(&source.path, OPEN_AIXM))?
                         }
@@ -767,6 +859,7 @@ impl AiracSources {
                 }
             }
             "faa_cifp" => crate::data::faa::cifp::Cifp::open(path)?.records(),
+            EUROCONTROL_DDR => DdrFiles::from_path(path)?.records()?,
             "faa_arcgis" => {
                 use crate::data::faa::arcgis::{features_values, parse_arcgis_features, read_faa_arcgis_folder};
                 let data = read_faa_arcgis_folder(path)?;
@@ -987,6 +1080,7 @@ mod tests {
             longitude: 1.36,
             region: None,
             source: source.to_string(),
+            kind: None,
         };
         let merged = merge_airports(vec![
             airport("xplane", "LFBO", Some("Toulouse Blagnac"), Some("TLS"), 43.63),

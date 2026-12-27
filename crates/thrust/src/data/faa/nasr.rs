@@ -658,6 +658,7 @@ pub fn parse_resolver_data_from_nasr_bytes(bytes: &[u8]) -> Result<NasrResolverD
                 longitude: p.longitude,
                 region: p.region.clone(),
                 source: "faa_nasr".to_string(),
+                kind: None,
             }
         })
         .collect();

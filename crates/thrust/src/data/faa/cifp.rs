@@ -46,6 +46,48 @@ pub fn cifp_effective_date(file_name: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(&format!("20{date}"), "%Y%m%d").ok()
 }
 
+/// Where the FAA publishes the archives of the CIFP.
+#[cfg(all(not(target_arch = "wasm32"), feature = "net"))]
+const CIFP_BASE_URL: &str = "https://aeronav.faa.gov/Upload_313-d/cifp";
+
+/// The name of the archive of the CIFP of a cycle starting at a date
+/// (2026-11-26: `CIFP_261126.zip`).
+pub fn cifp_file_name(effective: NaiveDate) -> String {
+    format!("CIFP_{}.zip", effective.format("%y%m%d"))
+}
+
+/// Downloads the archive of the CIFP of an AIRAC cycle into a folder
+/// (created if needed), under its official name ([`cifp_file_name`]); a
+/// file already there is kept. An error for a cycle not yet published.
+/// Requires the feature `net`.
+pub fn download_cifp<P: AsRef<Path>>(folder: P, airac_code: &str) -> Result<PathBuf, ThrustError> {
+    #[cfg(any(target_arch = "wasm32", not(feature = "net")))]
+    {
+        let _ = (airac_code, folder);
+        Err("CIFP download is disabled; enable feature 'net'".into())
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "net"))]
+    {
+        let effective = effective_date_from_airac_code(airac_code)?;
+        let folder = folder.as_ref();
+        std::fs::create_dir_all(folder)?;
+        let name = cifp_file_name(effective);
+        let output_path = folder.join(&name);
+        if output_path.exists() {
+            return Ok(output_path);
+        }
+        let bytes = reqwest::blocking::get(format!("{CIFP_BASE_URL}/{name}"))?
+            .error_for_status()?
+            .bytes()?;
+        // written whole, then renamed: no partial file under the final name
+        let partial = output_path.with_extension("zip.part");
+        std::fs::write(&partial, &bytes)?;
+        std::fs::rename(&partial, &output_path)?;
+        Ok(output_path)
+    }
+}
+
 /// The content of `FAACIFP18` in an archive (at its root or in a folder),
 /// its first `limit` bytes only when given.
 fn read_zip(path: &Path, limit: Option<u64>) -> Result<String, ThrustError> {
@@ -175,6 +217,7 @@ impl Cifp {
                     longitude: a.longitude,
                     region: Some(a.icao_code.clone()).filter(|r| !r.is_empty()),
                     source: LABEL.to_string(),
+                    kind: None,
                 }
             })
             .collect()

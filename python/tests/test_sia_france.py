@@ -16,7 +16,10 @@ def folder() -> Path:
     root = os.environ.get("AIRAC_DATA")
     if not root:
         pytest.skip("Set AIRAC_DATA (the folder of the AIRAC data sets)")
-    path = Path(root).expanduser() / "sia_france"
+    # now under other_aixm, else under its former name
+    path = Path(root).expanduser() / "other_aixm" / "france"
+    if not path.exists():
+        path = Path(root).expanduser() / "sia_france"
     if not path.exists() or not sia_france_exports(str(path)):
         pytest.skip(f"no export of the SIA in {path}")
     return path

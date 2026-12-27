@@ -782,7 +782,9 @@ impl Aixm45 {
     /// added to an edition:
     ///
     /// - aerodromes (`Ahp`): `icao` (the ICAO code, else the identifier of
-    ///   the AIP, e.g. LF0153 for a heliport), `iata`, `name`;
+    ///   the AIP, e.g. LF0153 for a heliport), `iata`, `name`, `kind` (from
+    ///   `codeType`: `AD`, `HP`, `LS`); the fictive ones left aside, codes
+    ///   of the AFS at a dummy position (LFFF, the ACC of Paris);
     /// - designated points (`Dpn`) as `waypoint`, the aerodromes among them
     ///   (`ADHP`) only when a route ends there, as `airport`;
     /// - navaids: a VOR with the DME or TACAN referring to it is one point,
@@ -794,6 +796,12 @@ impl Aixm45 {
             let Ok((latitude, longitude)) = position(a, "geoLat", "geoLong") else {
                 continue;
             };
+            // "Fictive airport only used for AFS", at 44°59'23"N 8°32'23"W
+            if a.text("txtDescrRefPt")
+                .is_some_and(|d| d.to_lowercase().contains("fictive"))
+            {
+                continue;
+            }
             let icao = a
                 .words("codeIcao")
                 .or_else(|| a.words("AhpUid/codeId"))
@@ -804,6 +812,9 @@ impl Aixm45 {
                 name: a.words("txtName"),
                 latitude,
                 longitude,
+                kind: a
+                    .text("codeType")
+                    .and_then(crate::data::core::aixm51::dataset::airport_kind),
             });
         }
         let mut points = Points::default();
@@ -1276,7 +1287,9 @@ mod tests {
     <Gbv><geoLat>425000.00N</geoLat><geoLong>0013000.00E</geoLong></Gbv>
     <Gbv><geoLat>430000.00N</geoLat><geoLong>0010000.00E</geoLong></Gbv></Gbr>
   <Obs><ObsUid mid="1"><geoLat>440000.00N</geoLat></ObsUid></Obs>
-  <Ahp><AhpUid mid="40"><codeId>LFBO</codeId></AhpUid><codeIata>TLS</codeIata><txtName>TOULOUSE BLAGNAC</txtName><geoLat>433806.00N</geoLat><geoLong>0012203.00E</geoLong></Ahp>
+  <Ahp><AhpUid mid="40"><codeId>LFBO</codeId></AhpUid><codeIata>TLS</codeIata><txtName>TOULOUSE BLAGNAC</txtName><codeType>AD</codeType><geoLat>433806.00N</geoLat><geoLong>0012203.00E</geoLong></Ahp>
+  <Ahp><AhpUid mid="41"><codeId>LFPJ</codeId></AhpUid><txtName>TAVERNY</txtName><codeIcao>LFPJ</codeIcao><codeType>LS</codeType><txtDescrRefPt>Fictive airport only used for AFS</txtDescrRefPt><geoLat>445923.0001N</geoLat><geoLong>0083223.0060W</geoLong></Ahp>
+  <Ahp><AhpUid mid="42"><codeId>LF0153</codeId></AhpUid><txtName>ABBEVILLE CENTRE HOSPITALIER</txtName><codeType>HP</codeType><geoLat>500605.54N</geoLat><geoLong>0014952.73E</geoLong></Ahp>
   <Dpn><DpnUid mid="50"><codeId>NARAK</codeId><geoLat>441743.00N</geoLat><geoLong>0014456.00E</geoLong></DpnUid><codeType>ICAO</codeType></Dpn>
   <Dpn><DpnUid mid="51"><codeId>LFBO</codeId><geoLat>433806.00N</geoLat><geoLong>0012203.00E</geoLong></DpnUid><codeType>ADHP</codeType><AhpUid><codeId>LFBO</codeId></AhpUid></Dpn>
   <Vor><VorUid mid="60"><codeId>TOU</codeId><geoLat>433050.00N</geoLat><geoLong>0011820.00E</geoLong></VorUid><txtName>TOULOUSE</txtName></Vor>
@@ -1326,8 +1339,11 @@ mod tests {
         assert_eq!(volume.hours.as_deref(), Some("SR-SS"));
         assert_eq!(volume.lower_flight_level(), Some(0.0));
 
-        assert_eq!(edition.airports.len(), 1);
+        // Taverny, fictive, left aside; the heliport of Abbeville kept
+        assert_eq!(edition.airports.len(), 2);
         assert_eq!(edition.airports[0].iata.as_deref(), Some("TLS"));
+        assert_eq!(edition.airports[0].kind.as_deref(), Some("airport"));
+        assert_eq!(edition.airports[1].kind.as_deref(), Some("heliport"));
         let points: Vec<_> = edition
             .points
             .iter()

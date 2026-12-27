@@ -18,8 +18,9 @@ type Setter = fn(&mut sources::AiracSources, PathBuf);
 /// The AIRAC data of several providers, each given by its path (a file or
 /// a folder of files, one per cycle): `eurocontrol` (AIXM), `eaipchina`,
 /// `aiploader`, `nasr`, `sia_france`, `faa_cifp`, `faa_arcgis`,
-/// `xplane` and `open_aixm` (the AIXM data sets some countries publish,
-/// `<country>/AIRAC_2613/`, as those of EUROCONTROL). For a date (`when`, the latest data if None), the data in
+/// `xplane`, `open_aixm` (the AIXM data sets some countries publish,
+/// `<country>/AIRAC_2613/`, as those of EUROCONTROL) and `eurocontrol_ddr`
+/// (the DDR data sets, used before the AIXM ones for a cycle these miss). For a date (`when`, the latest data if None), the data in
 /// effect of each provider are read on first use, then kept, and merged:
 /// the navigation points (`navaids()`: one record per point, the official
 /// sources first, completed by the others; X-Plane only completes the
@@ -32,7 +33,7 @@ pub struct AiracSources(sources::AiracSources);
 #[pymethods]
 impl AiracSources {
     #[new]
-    #[pyo3(signature = (*, eurocontrol=None, eaipchina=None, aiploader=None, nasr=None, sia_france=None, faa_cifp=None, faa_arcgis=None, xplane=None, open_aixm=None))]
+    #[pyo3(signature = (*, eurocontrol=None, eaipchina=None, aiploader=None, nasr=None, sia_france=None, faa_cifp=None, faa_arcgis=None, xplane=None, open_aixm=None, eurocontrol_ddr=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         eurocontrol: Option<PathBuf>,
@@ -44,6 +45,7 @@ impl AiracSources {
         faa_arcgis: Option<PathBuf>,
         xplane: Option<PathBuf>,
         open_aixm: Option<PathBuf>,
+        eurocontrol_ddr: Option<PathBuf>,
     ) -> Self {
         let mut inner = sources::AiracSources::new();
         let paths = [
@@ -56,8 +58,9 @@ impl AiracSources {
             faa_arcgis,
             xplane,
             open_aixm,
+            eurocontrol_ddr,
         ];
-        let setters: [Setter; 9] = [
+        let setters: [Setter; 10] = [
             sources::AiracSources::set_eurocontrol,
             sources::AiracSources::set_eaipchina,
             sources::AiracSources::set_aiploader,
@@ -67,6 +70,7 @@ impl AiracSources {
             sources::AiracSources::set_arcgis,
             sources::AiracSources::set_xplane,
             sources::AiracSources::set_open_aixm,
+            sources::AiracSources::set_eurocontrol_ddr,
         ];
         for (path, set) in paths.into_iter().zip(setters) {
             if let Some(path) = path {
@@ -74,6 +78,13 @@ impl AiracSources {
             }
         }
         AiracSources(inner)
+    }
+
+    /// Leave out the countries of a provider by folder (`label`:
+    /// `aiploader` or `open_aixm`; `countries`: the names of the folders,
+    /// `china`, `uk`), an empty list to take them all again.
+    fn exclude_countries(&mut self, label: &str, countries: Vec<String>) {
+        self.0.set_excluded_countries(label, countries);
     }
 
     /// The data of each provider for a date: `family`, `label` (the source

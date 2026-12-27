@@ -33,8 +33,11 @@ WASM bindings for browser/Node use-cases.
   EUROCONTROL, in Rust, Python (`AiracSources(open_aixm=…)`) and WASM
   (`EurocontrolResolver.fromOpenAixm`).
 - `AiracSources`: the sources of an `AIRAC_DATA` folder in effect at a date,
-  merged: navaids, airports, procedures, and the routes of field 15 (SIDs
-  and STARs joined with the transition named in the route).
+  merged: navaids, airports (with their kind: airport, heliport, landing
+  site), procedures, and the routes of field 15 (SIDs and STARs joined with
+  the transition named in the route); the DDR data sets of EUROCONTROL for
+  the cycles the AIXM data sets miss; countries of aiploader or
+  `open_aixm` left out on demand (`exclude_countries`).
 - Multi-language distribution:
   - PyPI wheels via `.github/workflows/wheels.yml`
   - npm package (`thrust-wasm`) via `.github/workflows/npm.yml`

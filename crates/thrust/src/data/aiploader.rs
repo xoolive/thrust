@@ -95,6 +95,10 @@ pub struct Airport {
     pub name: Option<String>,
     pub latitude: f64,
     pub longitude: f64,
+    /// `airport`, `heliport`, `landing_site`, when the source says (see
+    /// [`crate::data::core::aixm51::dataset::AirportRecord::kind`]).
+    #[serde(default)]
+    pub kind: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -21,6 +21,23 @@ pub struct AirportRecord {
     pub longitude: f64,
     pub region: Option<String>,
     pub source: String,
+    /// What it is, when the source says: `airport`, `heliport` (AIXM `HP`),
+    /// `airport_heliport` (`AH`, both) or `landing_site` (`LS`).
+    #[serde(default)]
+    pub kind: Option<String>,
+}
+
+/// The kind of an AIXM `AirportHeliport` (`codeAirportHeliport`): `AD`
+/// airport, `HP` heliport, `AH` both, `LS` landing site.
+pub fn airport_kind(code: &str) -> Option<String> {
+    match code.trim() {
+        "AD" => Some("airport"),
+        "HP" => Some("heliport"),
+        "AH" => Some("airport_heliport"),
+        "LS" => Some("landing_site"),
+        _ => None,
+    }
+    .map(str::to_string)
 }
 
 pub use crate::data::navaid::NavpointRecord;
@@ -86,12 +103,14 @@ fn parse_aixm_airports(source: &dyn AixmSource) -> Result<Vec<AirportRecord>, Th
             let mut name = String::new();
             let mut latitude = 0.0_f64;
             let mut longitude = 0.0_f64;
+            let mut kind = None;
             while let Ok(node) = find_node(
                 &mut reader,
                 vec![
                     QName("aixm:locationIndicatorICAO"),
                     QName("aixm:designatorIATA"),
                     QName("aixm:name"),
+                    QName("aixm:type"),
                     QName("aixm:ElevatedPoint"),
                 ],
                 Some(QName("aixm:AirportHeliport")),
@@ -100,6 +119,7 @@ fn parse_aixm_airports(source: &dyn AixmSource) -> Result<Vec<AirportRecord>, Th
                     QName("aixm:locationIndicatorICAO") => icao = read_text(&mut reader, node.name)?,
                     QName("aixm:designatorIATA") => iata = Some(read_text(&mut reader, node.name)?),
                     QName("aixm:name") => name = read_text(&mut reader, node.name)?,
+                    QName("aixm:type") => kind = airport_kind(&read_text(&mut reader, node.name)?),
                     QName("aixm:ElevatedPoint") => {
                         while let Ok(pos) =
                             find_node(&mut reader, vec![QName("gml:pos")], Some(QName("aixm:ElevatedPoint")))
@@ -129,6 +149,7 @@ fn parse_aixm_airports(source: &dyn AixmSource) -> Result<Vec<AirportRecord>, Th
                     longitude,
                     region: None,
                     source: source.label().to_string(),
+                    kind: kind.clone(),
                 });
                 if let Some(iata_code) = iata {
                     out.push(AirportRecord {
@@ -140,6 +161,7 @@ fn parse_aixm_airports(source: &dyn AixmSource) -> Result<Vec<AirportRecord>, Th
                         longitude,
                         region: None,
                         source: source.label().to_string(),
+                        kind: kind.clone(),
                     });
                 }
             }

@@ -16,6 +16,9 @@ pub struct AirportRecord {
     iata: Option<String>,
     icao: Option<String>,
     name: Option<String>,
+    /// `airport`, `heliport`, `airport_heliport` or `landing_site`, when the
+    /// source says it
+    kind: Option<String>,
     country: Option<String>,
     source: String,
 }
@@ -30,6 +33,7 @@ impl From<thrust::data::records::AirportRecord> for AirportRecord {
             iata: airport.iata,
             icao: airport.icao,
             name: airport.name,
+            kind: airport.kind,
             country: airport.region,
             source: airport.source,
         }
@@ -46,6 +50,9 @@ impl AirportRecord {
         d.set_item("source", &self.source)?;
         if let Some(altitude) = self.altitude {
             d.set_item("altitude", altitude)?;
+        }
+        if let Some(kind) = &self.kind {
+            d.set_item("kind", kind)?;
         }
         if let Some(iata) = &self.iata {
             d.set_item("iata", iata)?;
@@ -87,6 +94,7 @@ impl AixmAirportsSource {
                 iata: airport.iata,
                 icao: airport.icao,
                 name: airport.name,
+                kind: airport.kind,
                 country: None,
                 source: airport.source,
             })
@@ -134,6 +142,7 @@ impl NasrAirportsSource {
                 iata: Some(point.identifier.to_uppercase()).filter(|c| c.len() == 3),
                 icao: Some(point.identifier.to_uppercase()).filter(|c| c.len() == 4),
                 name: point.name,
+                kind: None,
                 country: None,
                 source: "faa_nasr".to_string(),
             })
@@ -170,6 +179,7 @@ fn edition_airports(editions: &[&Edition], source: &str) -> Vec<AirportRecord> {
             iata: airport.iata,
             icao: airport.icao,
             name: airport.name,
+            kind: airport.kind,
             country: airport.region,
             source: airport.source,
         })
@@ -295,6 +305,7 @@ impl DdrAirportsSource {
                 iata: None,
                 icao: Some(airport.code),
                 name: None,
+                kind: None,
                 country: None,
                 source: "eurocontrol_ddr".to_string(),
             })
@@ -369,6 +380,7 @@ impl FaaArcgisAirportsSource {
                 iata: if ident.len() == 3 { Some(ident) } else { None },
                 icao,
                 name: value_to_string(props.get("NAME")),
+                kind: None,
                 country: None,
                 source: "faa_arcgis".to_string(),
             });
