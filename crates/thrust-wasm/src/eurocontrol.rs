@@ -35,141 +35,6 @@ fn js_error(e: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&e.to_string())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::EurocontrolResolver;
-
-    #[test]
-    fn edition_airports_points_and_routes() {
-        let edition = thrust::data::aiploader::Edition {
-            manifest: serde_json::from_str(r#"{"format": 1, "country": "france", "effective": "2026-11-26"}"#).unwrap(),
-            points: serde_json::from_str(
-                r#"[{"id": "p1", "ident": "LFBO", "kind": "airport", "latitude": 43.63, "longitude": 1.37},
-                    {"id": "p2", "ident": "TOU", "kind": "VOR/DME", "latitude": 43.68, "longitude": 1.31, "name": "TOULOUSE",
-                     "frequency": "117.7 MHz", "channel": "124X"},
-                    {"id": "p3", "ident": "FISTO", "kind": "waypoint", "latitude": 44.0, "longitude": 1.5}]"#,
-            )
-            .unwrap(),
-            airports: serde_json::from_str(r#"[{"icao": "LFBO", "iata": "TLS", "latitude": 43.63, "longitude": 1.37}]"#)
-                .unwrap(),
-            routes: serde_json::from_str(r#"[{"designator": "UN871", "points": ["p2", "p3", "unknown"]}]"#).unwrap(),
-            procedures: serde_json::from_str(
-                r#"[{"airport": "LFBO", "kind": "SID", "designator": "FISTO5A",
-                     "legs": [{"fix": "p1"}, {"fix": "p2"}, {"fix": "p2"}, {"fix": "p3"}]}]"#,
-            )
-            .unwrap(),
-            airspaces: vec![],
-        };
-        let resolver =
-            EurocontrolResolver::from_records(thrust::data::records::edition_records(&[&edition], "sia_france"))
-                .unwrap();
-        assert_eq!(resolver.airports.len(), 1);
-        assert_eq!(resolver.airports[0].iata.as_deref(), Some("TLS"));
-        let kinds: Vec<_> = resolver
-            .navaids
-            .iter()
-            .map(|n| (n.code.as_str(), n.kind.as_str()))
-            .collect();
-        assert_eq!(kinds, [("TOU", "navaid"), ("FISTO", "fix")]);
-        let tou = &resolver.navaids[0];
-        assert_eq!(tou.r#type.as_deref(), Some("VOR/DME"));
-        assert_eq!((tou.frequency, tou.channel.as_deref()), (Some(117.7), Some("124X")));
-        assert_eq!(resolver.airways.len(), 1);
-        let sids = resolver.procedures.resolve("SID", "FISTO5A", Some("LFBO"), None, None);
-        assert_eq!(sids.len(), 1);
-        let fixes: Vec<_> = sids[0].legs.iter().filter_map(|l| l.fix.as_deref()).collect();
-        assert_eq!(fixes, ["LFBO", "TOU", "TOU", "FISTO"]);
-        let points = resolver.procedures.points("SID", "FISTO5A").unwrap();
-        assert_eq!(points.len(), 4);
-    }
-
-    #[test]
-    fn xplane_files() {
-        let data = thrust::data::xplane::XPlaneNavdata::from_texts(
-            Some(" 44.29527778  001.74888889 NARAK\n99\n"),
-            Some("3  43.68083333  001.30980556 000574 11770 130    0.0 TOU  TOULOUSE BLAGNAC VOR-DME\n"),
-            Some("UN869 001 TOU 43.680833 1.309806\nUN869 002 NARAK 44.295278 1.748889\n"),
-        );
-        let resolver = EurocontrolResolver::from_records(data.records()).unwrap();
-        let kinds: Vec<_> = resolver
-            .navaids
-            .iter()
-            .map(|n| (n.code.as_str(), n.kind.as_str()))
-            .collect();
-        assert_eq!(kinds, [("NARAK", "fix"), ("TOU", "navaid")]);
-        assert_eq!(resolver.navaids[1].frequency, Some(117.7));
-        assert_eq!(resolver.airways.len(), 1);
-    }
-
-    #[test]
-    fn cifp_and_xplane_procedures() {
-        let text = "\
-SUSAEAENRT   CHATY K20    R   L N34143269W118350015                       E0115     NAR           CHATY                    311752605
-SUSAP KLAXK2ALAX     0     129YHN33563299W118242898E012000128         1800018000C    MNAR    LOS ANGELES INTL              360341906
-SUSAP KLAXK2DCHATY52      010CHATYK2EA0EE      IF                                 + 05400     18000                        362771705
-";
-        let resolver = EurocontrolResolver::from_cifp(text).unwrap();
-        let sids = resolver.procedures.resolve("SID", "CHATY5", Some("KLAX"), None, None);
-        assert_eq!(sids.len(), 1);
-        assert_eq!(sids[0].legs[0].altitude.as_ref().unwrap().to_string(), "≥ 5400 ft");
-        assert_eq!(resolver.airports.len(), 1);
-
-        let mut data = thrust::data::xplane::XPlaneNavdata::from_texts(
-            Some(" 44.295277778    1.748888889  NARAK ENRT LF 2118994\n99\n"),
-            None,
-            None,
-        );
-        let sid = "SID:010,2,NARA1A,ALL,NARAK,LF,E,A,E   , ,   ,IF, , , , , ,      ,    ,    ,    ,    , ,     ,     ,     , ,   ,    ,   , , , , , , , , ;";
-        data.add_cifp("LFBO", sid);
-        let records = data.procedures("LFBO").unwrap();
-        assert_eq!(records[0].legs[0].latitude, Some(44.295277778));
-    }
-
-    #[test]
-    fn ddr_collapsed_sectors() {
-        let mut files = std::collections::HashMap::new();
-        files.insert("sectors.are".to_string(), ["3 P1", "0 0", "0 60", "60 60"].join("\n"));
-        files.insert("sectors.sls".to_string(), ["LFBBN1 X P1 195 295"].join("\n"));
-        files.insert(
-            "sectors.spc".to_string(),
-            ["A;LFBBCTA;BORDEAUX U/ACC;AUA;1;_", "S;LFBBN1;ES"].join("\n"),
-        );
-        let records = thrust::data::eurocontrol::ddr::records::DdrFiles::from_texts(files)
-            .records()
-            .unwrap();
-        let resolver = EurocontrolResolver::from_records(records).unwrap();
-        let cta = resolver.airspace("LFBBCTA").expect("LFBBCTA");
-        assert_eq!(cta.name.as_deref(), Some("BORDEAUX U/ACC"));
-        assert_eq!(cta.layers[0].upper, Some(295.0));
-    }
-
-    #[test]
-    fn ddr_procedures() {
-        let mut files = std::collections::HashMap::new();
-        files.insert(
-            "navpoints.nnpt".to_string(),
-            ["KEPER;WPT;44.0;2.0;_", "NIMER;WPT;44.5;2.2;_"].join("\n"),
-        );
-        files.insert(
-            "routes.routes".to_string(),
-            [
-                "L;KEPER9ELFBO;AP;999999999999;000000000000;KEPER;SP;1",
-                "L;KEPER9ELFBO;AP;999999999999;000000000000;NIMER;SP;2",
-            ]
-            .join("\n"),
-        );
-        let records = thrust::data::eurocontrol::ddr::records::DdrFiles::from_texts(files)
-            .records()
-            .unwrap();
-        let resolver = EurocontrolResolver::from_records(records).unwrap();
-        assert!(resolver.airways.is_empty());
-        let stars = resolver.procedures.resolve("STAR", "KEPER9E", None, Some("14R"), None);
-        assert_eq!(stars.len(), 1);
-        assert_eq!(stars[0].airport.as_deref(), Some("LFBO"));
-        assert_eq!(stars[0].legs.len(), 2);
-    }
-}
-
 fn compose_airspace(records: Vec<AirspaceRecord>) -> Option<AirspaceCompositeRecord> {
     let first = records.first()?;
     let designator = first.designator.clone();
@@ -850,5 +715,140 @@ impl EurocontrolResolver {
         }
 
         serde_wasm_bindgen::to_value(&segments).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EurocontrolResolver;
+
+    #[test]
+    fn edition_airports_points_and_routes() {
+        let edition = thrust::data::aiploader::Edition {
+            manifest: serde_json::from_str(r#"{"format": 1, "country": "france", "effective": "2026-11-26"}"#).unwrap(),
+            points: serde_json::from_str(
+                r#"[{"id": "p1", "ident": "LFBO", "kind": "airport", "latitude": 43.63, "longitude": 1.37},
+                    {"id": "p2", "ident": "TOU", "kind": "VOR/DME", "latitude": 43.68, "longitude": 1.31, "name": "TOULOUSE",
+                     "frequency": "117.7 MHz", "channel": "124X"},
+                    {"id": "p3", "ident": "FISTO", "kind": "waypoint", "latitude": 44.0, "longitude": 1.5}]"#,
+            )
+            .unwrap(),
+            airports: serde_json::from_str(r#"[{"icao": "LFBO", "iata": "TLS", "latitude": 43.63, "longitude": 1.37}]"#)
+                .unwrap(),
+            routes: serde_json::from_str(r#"[{"designator": "UN871", "points": ["p2", "p3", "unknown"]}]"#).unwrap(),
+            procedures: serde_json::from_str(
+                r#"[{"airport": "LFBO", "kind": "SID", "designator": "FISTO5A",
+                     "legs": [{"fix": "p1"}, {"fix": "p2"}, {"fix": "p2"}, {"fix": "p3"}]}]"#,
+            )
+            .unwrap(),
+            airspaces: vec![],
+        };
+        let resolver =
+            EurocontrolResolver::from_records(thrust::data::records::edition_records(&[&edition], "sia_france"))
+                .unwrap();
+        assert_eq!(resolver.airports.len(), 1);
+        assert_eq!(resolver.airports[0].iata.as_deref(), Some("TLS"));
+        let kinds: Vec<_> = resolver
+            .navaids
+            .iter()
+            .map(|n| (n.code.as_str(), n.kind.as_str()))
+            .collect();
+        assert_eq!(kinds, [("TOU", "navaid"), ("FISTO", "fix")]);
+        let tou = &resolver.navaids[0];
+        assert_eq!(tou.r#type.as_deref(), Some("VOR/DME"));
+        assert_eq!((tou.frequency, tou.channel.as_deref()), (Some(117.7), Some("124X")));
+        assert_eq!(resolver.airways.len(), 1);
+        let sids = resolver.procedures.resolve("SID", "FISTO5A", Some("LFBO"), None, None);
+        assert_eq!(sids.len(), 1);
+        let fixes: Vec<_> = sids[0].legs.iter().filter_map(|l| l.fix.as_deref()).collect();
+        assert_eq!(fixes, ["LFBO", "TOU", "TOU", "FISTO"]);
+        let points = resolver.procedures.points("SID", "FISTO5A").unwrap();
+        assert_eq!(points.len(), 4);
+    }
+
+    #[test]
+    fn xplane_files() {
+        let data = thrust::data::xplane::XPlaneNavdata::from_texts(
+            Some(" 44.29527778  001.74888889 NARAK\n99\n"),
+            Some("3  43.68083333  001.30980556 000574 11770 130    0.0 TOU  TOULOUSE BLAGNAC VOR-DME\n"),
+            Some("UN869 001 TOU 43.680833 1.309806\nUN869 002 NARAK 44.295278 1.748889\n"),
+        );
+        let resolver = EurocontrolResolver::from_records(data.records()).unwrap();
+        let kinds: Vec<_> = resolver
+            .navaids
+            .iter()
+            .map(|n| (n.code.as_str(), n.kind.as_str()))
+            .collect();
+        assert_eq!(kinds, [("NARAK", "fix"), ("TOU", "navaid")]);
+        assert_eq!(resolver.navaids[1].frequency, Some(117.7));
+        assert_eq!(resolver.airways.len(), 1);
+    }
+
+    #[test]
+    fn cifp_and_xplane_procedures() {
+        let text = "\
+SUSAEAENRT   CHATY K20    R   L N34143269W118350015                       E0115     NAR           CHATY                    311752605
+SUSAP KLAXK2ALAX     0     129YHN33563299W118242898E012000128         1800018000C    MNAR    LOS ANGELES INTL              360341906
+SUSAP KLAXK2DCHATY52      010CHATYK2EA0EE      IF                                 + 05400     18000                        362771705
+";
+        let resolver = EurocontrolResolver::from_cifp(text).unwrap();
+        let sids = resolver.procedures.resolve("SID", "CHATY5", Some("KLAX"), None, None);
+        assert_eq!(sids.len(), 1);
+        assert_eq!(sids[0].legs[0].altitude.as_ref().unwrap().to_string(), "≥ 5400 ft");
+        assert_eq!(resolver.airports.len(), 1);
+
+        let mut data = thrust::data::xplane::XPlaneNavdata::from_texts(
+            Some(" 44.295277778    1.748888889  NARAK ENRT LF 2118994\n99\n"),
+            None,
+            None,
+        );
+        let sid = "SID:010,2,NARA1A,ALL,NARAK,LF,E,A,E   , ,   ,IF, , , , , ,      ,    ,    ,    ,    , ,     ,     ,     , ,   ,    ,   , , , , , , , , ;";
+        data.add_cifp("LFBO", sid);
+        let records = data.procedures("LFBO").unwrap();
+        assert_eq!(records[0].legs[0].latitude, Some(44.295277778));
+    }
+
+    #[test]
+    fn ddr_collapsed_sectors() {
+        let mut files = std::collections::HashMap::new();
+        files.insert("sectors.are".to_string(), ["3 P1", "0 0", "0 60", "60 60"].join("\n"));
+        files.insert("sectors.sls".to_string(), ["LFBBN1 X P1 195 295"].join("\n"));
+        files.insert(
+            "sectors.spc".to_string(),
+            ["A;LFBBCTA;BORDEAUX U/ACC;AUA;1;_", "S;LFBBN1;ES"].join("\n"),
+        );
+        let records = thrust::data::eurocontrol::ddr::records::DdrFiles::from_texts(files)
+            .records()
+            .unwrap();
+        let resolver = EurocontrolResolver::from_records(records).unwrap();
+        let cta = resolver.airspace("LFBBCTA").expect("LFBBCTA");
+        assert_eq!(cta.name.as_deref(), Some("BORDEAUX U/ACC"));
+        assert_eq!(cta.layers[0].upper, Some(295.0));
+    }
+
+    #[test]
+    fn ddr_procedures() {
+        let mut files = std::collections::HashMap::new();
+        files.insert(
+            "navpoints.nnpt".to_string(),
+            ["KEPER;WPT;44.0;2.0;_", "NIMER;WPT;44.5;2.2;_"].join("\n"),
+        );
+        files.insert(
+            "routes.routes".to_string(),
+            [
+                "L;KEPER9ELFBO;AP;999999999999;000000000000;KEPER;SP;1",
+                "L;KEPER9ELFBO;AP;999999999999;000000000000;NIMER;SP;2",
+            ]
+            .join("\n"),
+        );
+        let records = thrust::data::eurocontrol::ddr::records::DdrFiles::from_texts(files)
+            .records()
+            .unwrap();
+        let resolver = EurocontrolResolver::from_records(records).unwrap();
+        assert!(resolver.airways.is_empty());
+        let stars = resolver.procedures.resolve("STAR", "KEPER9E", None, Some("14R"), None);
+        assert_eq!(stars.len(), 1);
+        assert_eq!(stars[0].airport.as_deref(), Some("LFBO"));
+        assert_eq!(stars[0].legs.len(), 2);
     }
 }
