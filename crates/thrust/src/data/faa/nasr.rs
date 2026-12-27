@@ -843,7 +843,16 @@ pub fn nasr_procedures(
         let reversed = legs.len() > 1
             && legs[1].next_point.as_deref().map(str::trim) == Some(legs[0].point.trim())
             && legs[0].next_point.as_deref().map(str::trim) != Some(legs[1].point.trim());
-        if reversed {
+        // a body named from its first point to its last (`CLAWW-LBSTA`)
+        // listed the other way: the SIDs of the CSV files until 2026-08
+        // (LBSTA, SHAUN, CLMPP, CLAWW), in the order of flight since
+        let named_backwards = route_name.split_once('-').is_some_and(|(first, last)| {
+            let (first, last) = (first.trim(), last.trim());
+            first != last
+                && legs.first().is_some_and(|l| l.point.trim().eq_ignore_ascii_case(last))
+                && legs.last().is_some_and(|l| l.point.trim().eq_ignore_ascii_case(first))
+        });
+        if reversed || named_backwards {
             legs.reverse();
         }
         let idents: Vec<String> = legs.iter().map(|l| l.point.trim().to_uppercase()).collect();
@@ -861,6 +870,17 @@ pub fn nasr_procedures(
                 .map(String::from);
             name.unwrap_or_else(|| route_name.split_whitespace().next().unwrap_or(&route_name).to_string())
         });
+        // a transition the other way (the CSV files until 2026-08): that of
+        // a SID ends at its point (ACONY3, SAPPO), that of a STAR starts
+        // there
+        let mut idents = idents;
+        if let Some(name) = &transition_name {
+            let at = |i: Option<&String>| i.is_some_and(|i| i.eq_ignore_ascii_case(name));
+            let (start, end) = (at(idents.first()), at(idents.last()));
+            if (sid && start && !end) || (!sid && end && !start) {
+                idents.reverse();
+            }
+        }
         let mut airports: Vec<(String, Vec<String>)> = vec![];
         if transition_name.is_some() {
             for airport in served.get(&(kind.clone(), code.clone())).cloned().unwrap_or_default() {

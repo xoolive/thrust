@@ -507,7 +507,7 @@ pub fn parse_record(line: &str) -> Option<Arinc424Record> {
         columns(line, 6, 6).chars().next().unwrap_or(' ')
     };
     // the continuation number: column 39 for the legs, 22 for the others
-    let continuation = if section == 'P' && matches!(subsection, 'D' | 'E' | 'F') {
+    let continuation = if section == 'P' && matches!(subsection, 'D'..='F') {
         char_at(line, 39)
     } else {
         char_at(line, 22)
@@ -516,7 +516,7 @@ pub fn parse_record(line: &str) -> Option<Arinc424Record> {
         return None;
     }
     match (section, subsection) {
-        ('P', 'D' | 'E' | 'F') => parse_leg(line).map(|leg| Arinc424Record::Leg(Box::new(leg))),
+        ('P', 'D'..='F') => parse_leg(line).map(|leg| Arinc424Record::Leg(Box::new(leg))),
         ('P', 'A') => parse_airport(line).map(Arinc424Record::Airport),
         ('P', 'G') => parse_runway(line).map(Arinc424Record::Runway),
         ('P', 'C') | ('E', 'A') => parse_waypoint(line, section, subsection).map(Arinc424Record::Point),
@@ -956,7 +956,7 @@ pub fn procedure_records(
     type Parts<'a> = Vec<((char, String), Vec<&'a Arinc424Leg>)>;
     let mut procedures: Vec<((String, char, String), Parts)> = vec![];
     let mut index: HashMap<(String, char, String), usize> = HashMap::new();
-    for leg in legs.iter().filter(|l| matches!(l.subsection, 'D' | 'E' | 'F')) {
+    for leg in legs.iter().filter(|l| matches!(l.subsection, 'D'..='F')) {
         let key = (leg.airport.clone(), leg.subsection, leg.procedure.clone());
         let i = *index.entry(key.clone()).or_insert_with(|| {
             procedures.push((key, vec![]));
