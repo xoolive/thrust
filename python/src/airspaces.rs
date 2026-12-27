@@ -247,7 +247,7 @@ airspace_methods!(FaaAirspacesSource, {
 });
 
 /// The airspaces of the archives of aiploader in a folder
-/// (`<root>/<country>/<date>.tar.zst`), in effect at `when` (a datetime, a
+/// (`<root>/<region>/<country>/<date>.tar.zst`), in effect at `when` (a datetime, a
 /// date or a string; now if None): one record per volume.
 #[pyclass]
 pub struct AiploaderAirspacesSource {

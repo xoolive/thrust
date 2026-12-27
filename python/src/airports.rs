@@ -1,6 +1,5 @@
 use pyo3::{exceptions::PyOSError, prelude::*, types::PyDict};
 use serde_json::Value;
-use std::fs::File;
 use std::path::PathBuf;
 use thrust::data::aiploader::Edition;
 use thrust::data::core::aixm51::dataset::parse_aixm_dataset;
@@ -19,6 +18,22 @@ pub struct AirportRecord {
     name: Option<String>,
     country: Option<String>,
     source: String,
+}
+
+impl From<thrust::data::records::AirportRecord> for AirportRecord {
+    fn from(airport: thrust::data::records::AirportRecord) -> Self {
+        AirportRecord {
+            code: airport.code,
+            latitude: airport.latitude,
+            longitude: airport.longitude,
+            altitude: None,
+            iata: airport.iata,
+            icao: airport.icao,
+            name: airport.name,
+            country: airport.region,
+            source: airport.source,
+        }
+    }
 }
 
 #[pymethods]
@@ -171,7 +186,7 @@ fn resolve_in(airports: &[AirportRecord], code: &str) -> Vec<AirportRecord> {
 }
 
 /// The airports of the archives of aiploader in a folder
-/// (`<root>/<country>/<date>.tar.zst`), in effect at `when` (a datetime, a
+/// (`<root>/<region>/<country>/<date>.tar.zst`), in effect at `when` (a datetime, a
 /// date or a string; now if None).
 #[pyclass]
 pub struct AiploaderAirportsSource {
@@ -311,8 +326,10 @@ pub struct FaaArcgisAirportsSource {
 impl FaaArcgisAirportsSource {
     #[new]
     fn new(path: PathBuf) -> PyResult<Self> {
-        let file = File::open(path.join("faa_airports.json")).map_err(|e| PyOSError::new_err(e.to_string()))?;
-        let payload: Value = serde_json::from_reader(file).map_err(|e| PyOSError::new_err(e.to_string()))?;
+        // faa_airports.json, or compressed with Zstandard (.json.zst)
+        let payload: Value = thrust::data::faa::arcgis::read_faa_arcgis_file(&path, "faa_airports.json")
+            .map_err(|e| PyOSError::new_err(e.to_string()))?
+            .ok_or_else(|| PyOSError::new_err(format!("no faa_airports.json(.zst) in {}", path.display())))?;
 
         let mut airports = Vec::new();
         for feat in payload

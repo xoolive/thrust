@@ -1,6 +1,6 @@
 [package]
 name = "traffic-thrust"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 authors = ["Xavier Olive <git@xoolive.org>"]
 description = "Core Rust parsers and resolvers for aviation navigation data"
@@ -27,6 +27,7 @@ ts-rs = { version = "12", features = ["no-serde-warnings"], optional = true }
 reqwest = { version = "0.12.28", default-features = false, features = ["blocking", "json", "rustls-tls"], optional = true }
 tokio = { version = "1", features = ["full"], optional = true }
 tracing = "0.1.44"
+# axum, tokio, tower-http, tracing-subscriber: the feature `rest` (below)
 tracing-subscriber = { version = "0.3.23", optional = true }
 axum = { version = "0.8", features = ["macros", "tokio"], optional = true }
 tower-http = { version = "0.7", features = ["cors"], optional = true }
@@ -38,6 +39,10 @@ ruzstd = "0.9.1"
 default = []
 typescript = ["dep:ts-rs"]
 net = ["dep:reqwest"]
+# Only for the example `field15_serve` (cargo run --example field15_serve
+# --features rest): an HTTP server (axum) resolving the routes of field 15
+# posted to it. No code of the library uses these dependencies, which cargo
+# reports as unused.
 rest = ["dep:axum", "dep:tokio", "dep:tracing-subscriber", "dep:tower-http"]
 
 [dev-dependencies]

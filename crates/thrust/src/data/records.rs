@@ -91,6 +91,7 @@ pub fn edition_navpoint(point: &crate::data::aiploader::Point, country: &str, so
             .and_then(parse_channel)
             .or_else(|| point.frequency.as_deref().and_then(parse_channel)),
         hours: point.hours.clone(),
+        declination: point.declination,
         point_type,
         region: Some(country.to_string()).filter(|c| !c.is_empty()),
         source: source.to_string(),

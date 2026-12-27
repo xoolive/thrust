@@ -2,13 +2,22 @@
 //!
 //! [`AiracSources`] knows where the data of each provider is: a folder of
 //! EUROCONTROL AIXM folders (`AIRAC_2611`, `AIRAC_2612`…), a folder of
-//! archives of the AIP data set of China (`CN_AIP-DS_*.zip`). For a date,
-//! it selects the cycle of each provider ([`eurocontrol_cycle`],
-//! [`eaipchina_archive`]), reads it on first use (a cycle is read once, and
-//! only when asked for), and merges the providers into one
-//! [`AirwayDatabase`], so that a route crossing them is resolved.
+//! archives of the AIP data set of China (`CN_AIP-DS_*.zip`), the archives
+//! of aiploader, the exports of the SIA (France), the NASR subscription
+//! files, the CIFP and the open data portal (ArcGIS) of the FAA, the
+//! navigation data of X-Plane. For a date, it selects the cycle of each
+//! provider ([`eurocontrol_cycle`], [`eaipchina_archive`]…), reads it on
+//! first use (a cycle is read once, and only when asked for), and merges
+//! the providers:
+//!
+//! - into one [`AirwayDatabase`] ([`AiracSources::database`]), so that a
+//!   route crossing them is resolved (the official sources with routes:
+//!   EUROCONTROL, China, aiploader, SIA France, NASR);
+//! - into one list of navigation points ([`AiracSources::navaids`]), of
+//!   airports ([`AiracSources::airports`]) and of procedures
+//!   ([`AiracSources::procedures`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -16,15 +25,23 @@ use chrono::{DateTime, Utc};
 
 use crate::data::airac::{airac_code_from_date, day_start, effective_date_from_airac_code, select};
 use crate::data::eaipchina::{ArchiveMetadata, EaipChinaArchives};
+use crate::data::eurocontrol::aixm::EurocontrolAixm;
 use crate::data::eurocontrol::database::AirwayDatabase;
+use crate::data::navaid::{completed, is_official, NavpointRecord};
+use crate::data::procedures::ProcedureRecord;
+use crate::data::records::{AirportRecord, Records};
+use crate::data::xplane::{XPlaneFallback, XPlaneNavdata};
 use crate::error::ThrustError;
 
 /// The data selected for a provider and a date.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectedSource {
-    /// `eurocontrol` or `eaipchina`.
+    /// `eurocontrol`, `eaipchina`, `aiploader`, `sia_france`, `faa` or
+    /// `xplane`.
     pub family: String,
-    /// `eurocontrol_aixm` or `eaipchina_aixm`.
+    /// The label of the records: `eurocontrol_aixm`, `eaipchina_aixm`,
+    /// `aiploader`, `sia_france`, `faa_nasr`, `faa_cifp`, `faa_arcgis`,
+    /// `xplane`.
     pub label: String,
     /// The folder or the archive read.
     pub path: PathBuf,
@@ -123,8 +140,19 @@ pub fn eaipchina_archive(path: &Path, when: Option<DateTime<Utc>>) -> Result<Sel
 /// [`crate::data::aiploader::at`]), listed in `airac` (`japan 2026-11-26,
 /// korea 2026-12-10`); none when the folder has no archive.
 pub fn aiploader_editions(root: &Path, when: Option<DateTime<Utc>>) -> Option<SelectedSource> {
+    aiploader_editions_without(root, when, &BTreeSet::new())
+}
+
+/// As [`aiploader_editions`], without the countries named (the names of
+/// their folders).
+pub fn aiploader_editions_without(
+    root: &Path,
+    when: Option<DateTime<Utc>>,
+    excluded: &BTreeSet<String>,
+) -> Option<SelectedSource> {
     let day = when.map(|t| t.format("%Y-%m-%d").to_string());
-    let available = crate::data::aiploader::editions(root);
+    let mut available = crate::data::aiploader::editions(root);
+    available.retain(|country, _| !excluded.contains(country));
     if available.is_empty() {
         return None;
     }
@@ -176,6 +204,235 @@ pub fn nasr_file(path: &Path, when: Option<DateTime<Utc>>) -> Option<SelectedSou
     Some(source(selected.entry.1.clone(), selected.in_effect))
 }
 
+/// The label of the AIXM data sets of the countries (see
+/// [`AiracSources::set_open_aixm`]).
+pub const OPEN_AIXM: &str = "open_aixm";
+
+/// The cycles of the AIXM data sets of the countries in a folder
+/// (`<country>/AIRAC_2613`), each the one in effect at `when` (the rule of
+/// [`eurocontrol_cycle`]), in the order of the countries' names.
+pub fn open_aixm_cycles(root: &Path, when: Option<DateTime<Utc>>) -> Vec<SelectedSource> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut countries: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    countries.sort();
+    countries
+        .iter()
+        .filter_map(|country| eurocontrol_cycle(country, None, when).ok())
+        .filter(|s| EurocontrolAixm::is_folder(&s.path))
+        .map(|s| SelectedSource {
+            family: OPEN_AIXM.to_string(),
+            label: OPEN_AIXM.to_string(),
+            ..s
+        })
+        .collect()
+}
+
+/// The export of the SIA in effect at a date: the zip file itself, or in a
+/// folder of exports the one chosen by
+/// [`crate::data::sia_france::SiaFranceExports::select`] (`exact` false
+/// before them all).
+pub fn sia_france_export(path: &Path, when: Option<DateTime<Utc>>) -> Option<SelectedSource> {
+    use crate::data::sia_france::{ExportMetadata, SiaFranceExports};
+    let source = |file: PathBuf, airac: Option<String>, exact: bool| SelectedSource {
+        family: "sia_france".to_string(),
+        label: "sia_france".to_string(),
+        path: file,
+        airac,
+        exact,
+    };
+    if path.is_file() {
+        let name = path.file_name()?.to_string_lossy().to_string();
+        return Some(source(
+            path.to_path_buf(),
+            ExportMetadata::from_file_name(&name).airac,
+            true,
+        ));
+    }
+    let exports = SiaFranceExports::open(path).ok()?;
+    let selected = exports.select(when)?;
+    let (metadata, file) = selected.entry;
+    Some(source(file.clone(), metadata.airac.clone(), selected.in_effect))
+}
+
+/// The CIFP of the FAA in effect at a date: the file itself, or in a folder
+/// the one chosen by [`crate::data::faa::cifp::select_file`].
+pub fn cifp_file(path: &Path, when: Option<DateTime<Utc>>) -> Option<SelectedSource> {
+    use crate::data::faa::cifp::{effective_date, select_file};
+    let (file, exact) = select_file(path, when).ok()?;
+    Some(SelectedSource {
+        family: "faa".to_string(),
+        label: "faa_cifp".to_string(),
+        airac: effective_date(&file).map(airac_code_from_date),
+        path: file,
+        exact,
+    })
+}
+
+/// The navigation data of X-Plane in effect at a date: `path` itself (a
+/// folder with `earth_fix.dat`… or a zip archive), or in a folder of them
+/// named after their cycle (`xplane11_native_1901.zip`, `1901`), the one in
+/// effect at `when` as [`select`] does.
+pub fn xplane_data(path: &Path, when: Option<DateTime<Utc>>) -> Option<SelectedSource> {
+    let source = |path: PathBuf, airac: Option<String>, exact: bool| SelectedSource {
+        family: "xplane".to_string(),
+        label: crate::data::xplane::LABEL.to_string(),
+        path,
+        airac,
+        exact,
+    };
+    // the cycle in a name: `1901`, `…_1901.zip`
+    let cycle_of = |path: &Path| -> Option<String> {
+        let name = path.file_name()?.to_string_lossy().to_lowercase();
+        let stem = name.strip_suffix(".zip").unwrap_or(&name);
+        let cycle = stem.rsplit('_').next()?;
+        let valid = cycle.len() == 4 && cycle.chars().all(|c| c.is_ascii_digit());
+        valid.then(|| cycle.to_string())
+    };
+    let is_data = |path: &Path| {
+        path.is_file()
+            || path.join(crate::data::xplane::FIX_FILE).exists()
+            || path.join(crate::data::xplane::NAV_FILE).exists()
+    };
+    if is_data(path) {
+        return Some(source(path.to_path_buf(), cycle_of(path), true));
+    }
+    let mut cycles: Vec<(String, PathBuf)> = std::fs::read_dir(path)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| is_data(p))
+        .filter_map(|p| Some((cycle_of(&p)?, p)))
+        .collect();
+    cycles.sort();
+    let chosen = select(&cycles, when, |(cycle, _)| {
+        effective_date_from_airac_code(cycle).ok().map(day_start)
+    })?;
+    let (cycle, path) = chosen.entry.clone();
+    Some(source(path, Some(cycle), chosen.in_effect))
+}
+
+/// Two records of the same airport (or navaid) further than this (km) are
+/// not completed with each other ([`AiracSources::airports`]).
+pub const AIRPORT_WITHIN_KM: f64 = 10.;
+
+/// Two navigation points of the same code within this distance (km) are
+/// the same point ([`AiracSources::navaids`], as `completed()` in traffic).
+pub const NAVAID_WITHIN_KM: f64 = 1.;
+
+fn distance_km(a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (p1, p2) = (a.0.to_radians(), b.0.to_radians());
+    let (dp, dl) = (p2 - p1, (b.1 - a.1).to_radians());
+    let h = (dp / 2.).sin().powi(2) + p1.cos() * p2.cos() * (dl / 2.).sin().powi(2);
+    2. * 6371. * h.min(1.).sqrt().asin()
+}
+
+/// The navigation points of several sources, the best first (the official
+/// sources first, in their order, then the open ones): one record per
+/// point, the first record of a code within [`NAVAID_WITHIN_KM`] (of the
+/// same kind, a fix or a navaid, and an NDB apart from the other navaids),
+/// completed by the others as [`completed`] does (an open source only
+/// completes the frequency). The records of a source at the same place with
+/// another type (the VOR and the DME of a VOR/DME) are all kept; a point of
+/// an open source alone is kept.
+pub fn merge_navpoints(points: Vec<NavpointRecord>) -> Vec<NavpointRecord> {
+    let mut points = points;
+    // stable: the order of the sources kept within each group
+    points.sort_by_key(|p| !is_official(&p.source));
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut order: Vec<String> = vec![];
+    for (i, point) in points.iter().enumerate() {
+        let code = point.code.to_uppercase();
+        groups
+            .entry(code.clone())
+            .or_insert_with(|| {
+                order.push(code);
+                vec![]
+            })
+            .push(i);
+    }
+    let class = |p: &NavpointRecord| {
+        let ndb = p.r#type.as_ref().is_some_and(|t| t.is_ndb());
+        (p.kind == "fix", ndb)
+    };
+    let mut out = Vec::with_capacity(points.len());
+    for code in order {
+        let members: Vec<NavpointRecord> = groups[&code].iter().map(|&i| points[i].clone().normalized()).collect();
+        let mut kept: Vec<&NavpointRecord> = vec![];
+        for point in &members {
+            let here = (point.latitude, point.longitude);
+            let known = kept.iter().any(|k| {
+                class(k) == class(point)
+                    && (k.source != point.source || k.r#type == point.r#type)
+                    && distance_km(here, (k.latitude, k.longitude)) <= NAVAID_WITHIN_KM
+            });
+            if known {
+                continue;
+            }
+            kept.push(point);
+            let others: Vec<NavpointRecord> = members.iter().filter(|o| class(o) == class(point)).cloned().collect();
+            out.push(completed(point, &others, NAVAID_WITHIN_KM));
+        }
+    }
+    out
+}
+
+/// The airports of several sources, the best first (the official sources
+/// first, in their order): one record per airport (the same ICAO code, else
+/// the same code, within [`AIRPORT_WITHIN_KM`]), the first one, with its
+/// position, its missing fields (name, IATA code, region) completed by the
+/// others.
+pub fn merge_airports(airports: Vec<AirportRecord>) -> Vec<AirportRecord> {
+    let mut airports = airports;
+    airports.sort_by_key(|a| !is_official(&a.source));
+    let key = |a: &AirportRecord| a.icao.clone().unwrap_or_else(|| a.code.clone()).trim().to_uppercase();
+    let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut order: Vec<String> = vec![];
+    for (i, airport) in airports.iter().enumerate() {
+        groups
+            .entry(key(airport))
+            .or_insert_with(|| {
+                order.push(key(airport));
+                vec![]
+            })
+            .push(i);
+    }
+    let mut out = Vec::with_capacity(airports.len());
+    for code in order {
+        let members: Vec<&AirportRecord> = groups[&code].iter().map(|&i| &airports[i]).collect();
+        let mut merged: Vec<AirportRecord> = vec![];
+        for airport in members {
+            let here = (airport.latitude, airport.longitude);
+            let same = merged
+                .iter_mut()
+                .find(|m| distance_km(here, (m.latitude, m.longitude)) <= AIRPORT_WITHIN_KM);
+            match same {
+                Some(m) => {
+                    if m.name.is_none() {
+                        m.name = airport.name.clone();
+                    }
+                    if m.iata.is_none() {
+                        m.iata = airport.iata.clone();
+                    }
+                    if m.icao.is_none() {
+                        m.icao = airport.icao.clone();
+                    }
+                    if m.region.is_none() {
+                        m.region = airport.region.clone();
+                    }
+                }
+                None => merged.push(airport.clone()),
+            }
+        }
+        out.extend(merged);
+    }
+    out
+}
+
 /// Where the AIRAC data of each provider is, and the data read so far.
 #[derive(Debug, Default)]
 pub struct AiracSources {
@@ -183,11 +440,44 @@ pub struct AiracSources {
     eaipchina: Option<PathBuf>,
     aiploader: Option<PathBuf>,
     nasr: Option<PathBuf>,
+    sia_france: Option<PathBuf>,
+    cifp: Option<PathBuf>,
+    arcgis: Option<PathBuf>,
+    xplane: Option<PathBuf>,
+    open_aixm: Option<PathBuf>,
+    /// The countries left aside, by label (`aiploader`, `open_aixm`): the
+    /// names of their folders.
+    excluded: HashMap<String, BTreeSet<String>>,
     /// The data sets read, by path (and editions, for aiploader).
     read: Mutex<HashMap<String, Arc<AirwayDatabase>>>,
     /// The merged databases, by the keys of their data sets.
     merged: Mutex<HashMap<Vec<String>, Arc<AirwayDatabase>>>,
+    /// The records of the data sets read, by the same keys.
+    records: Mutex<HashMap<String, Arc<Records>>>,
+    /// The data of X-Plane read, by path (for the procedures, read by
+    /// airport).
+    xplane_read: Mutex<HashMap<PathBuf, Arc<XPlaneNavdata>>>,
+    /// The source of last resort of the routes, by path of X-Plane
+    xplane_fallback: Mutex<HashMap<PathBuf, Arc<XPlaneFallback>>>,
 }
+
+/// The key of a data set selected (aiploader: the editions selected, in
+/// `airac`, are part of it).
+fn key(source: &SelectedSource) -> String {
+    format!("{}|{}", source.path.display(), source.airac.as_deref().unwrap_or(""))
+}
+
+/// The labels of the data sets merged into the routes of
+/// [`AiracSources::database`].
+const ROUTE_LABELS: [&str; 7] = [
+    "eurocontrol_aixm",
+    "open_aixm",
+    "eaipchina_aixm",
+    "aiploader",
+    "faa_nasr",
+    "sia_france",
+    "faa_cifp",
+];
 
 impl AiracSources {
     pub fn new() -> Self {
@@ -207,7 +497,7 @@ impl AiracSources {
         self.clear();
     }
 
-    /// The archives of aiploader (`<root>/<country>/<date>.tar.zst`: Japan,
+    /// The archives of aiploader (`<root>/<region>/<country>/<date>.tar.zst`: Japan,
     /// Korea, Kazakhstan…): for each country and table, the latest edition in
     /// effect at the date.
     pub fn set_aiploader(&mut self, path: impl Into<PathBuf>) {
@@ -222,12 +512,67 @@ impl AiracSources {
         self.clear();
     }
 
+    /// The exports of the SIA (France): a zip
+    /// (`export_xml_bd_sia_<date>-v<NN>.zip`), or a folder of them.
+    pub fn set_sia_france(&mut self, path: impl Into<PathBuf>) {
+        self.sia_france = Some(path.into());
+        self.clear();
+    }
+
+    /// The CIFP of the FAA: an archive (`CIFP_YYMMDD.zip`), `FAACIFP18`, or
+    /// a folder of archives.
+    pub fn set_cifp(&mut self, path: impl Into<PathBuf>) {
+        self.cifp = Some(path.into());
+        self.clear();
+    }
+
+    /// The layers of the open data portal of the FAA, in a folder (see
+    /// [`crate::data::faa::arcgis::download_faa_arcgis`]): not by cycle.
+    pub fn set_arcgis(&mut self, path: impl Into<PathBuf>) {
+        self.arcgis = Some(path.into());
+        self.clear();
+    }
+
+    /// The AIXM 5.1 data sets some countries publish, in the layout of
+    /// EUROCONTROL (`<root>/<country>/AIRAC_2613/AirportHeliport.BASELINE.zip`):
+    /// for each country, the cycle in effect at the date.
+    pub fn set_open_aixm(&mut self, path: impl Into<PathBuf>) {
+        self.open_aixm = Some(path.into());
+        self.clear();
+    }
+
+    /// The navigation data of X-Plane: a folder or a zip archive
+    /// (`xplane11_native_1901.zip`), or a folder of them named after their
+    /// cycle. An open source: its points only complete the frequencies of
+    /// the others.
+    pub fn set_xplane(&mut self, path: impl Into<PathBuf>) {
+        self.xplane = Some(path.into());
+        self.clear();
+    }
+
+    /// Leaves aside the countries named (the names of their folders:
+    /// `japan`, `uk`) of a provider by countries (`aiploader`, `open_aixm`),
+    /// in place of those left aside before.
+    pub fn set_excluded_countries(&mut self, label: &str, countries: impl IntoIterator<Item = String>) {
+        self.excluded.insert(label.to_string(), countries.into_iter().collect());
+        self.clear();
+    }
+
+    /// The countries left aside of a provider.
+    fn excluded(&self, label: &str) -> BTreeSet<String> {
+        self.excluded.get(label).cloned().unwrap_or_default()
+    }
+
     fn clear(&mut self) {
         self.read.lock().expect("lock").clear();
         self.merged.lock().expect("lock").clear();
+        self.records.lock().expect("lock").clear();
+        self.xplane_read.lock().expect("lock").clear();
+        self.xplane_fallback.lock().expect("lock").clear();
     }
 
-    /// The data of each provider for a date (or the latest data).
+    /// The data of each provider for a date (or the latest data): the
+    /// official sources first, X-Plane last.
     pub fn select(&self, when: Option<DateTime<Utc>>) -> Result<Vec<SelectedSource>, ThrustError> {
         let mut selected = Vec::new();
         if let Some(path) = &self.eurocontrol {
@@ -236,33 +581,71 @@ impl AiracSources {
         if let Some(path) = &self.eaipchina {
             selected.push(eaipchina_archive(path, when)?);
         }
+        if let Some(path) = &self.sia_france {
+            selected.extend(sia_france_export(path, when));
+        }
+        if let Some(path) = &self.open_aixm {
+            let excluded = self.excluded(OPEN_AIXM);
+            selected.extend(open_aixm_cycles(path, when).into_iter().filter(|s| {
+                // the folder of the country, right under the root
+                let country = s.path.strip_prefix(path).ok().and_then(|p| p.components().next());
+                !country.is_some_and(|c| excluded.contains(&c.as_os_str().to_string_lossy().to_string()))
+            }));
+        }
         if let Some(path) = &self.aiploader {
-            if let Some(source) = aiploader_editions(path, when) {
-                selected.push(source);
-            }
+            selected.extend(aiploader_editions_without(path, when, &self.excluded("aiploader")));
         }
         if let Some(path) = &self.nasr {
-            if let Some(source) = nasr_file(path, when) {
-                selected.push(source);
-            }
+            selected.extend(nasr_file(path, when));
+        }
+        if let Some(path) = &self.cifp {
+            selected.extend(cifp_file(path, when));
+        }
+        if let Some(path) = self.arcgis.as_ref().filter(|p| p.is_dir()) {
+            selected.push(SelectedSource {
+                family: "faa".to_string(),
+                label: "faa_arcgis".to_string(),
+                path: path.clone(),
+                airac: None,
+                exact: true,
+            });
+        }
+        if let Some(path) = &self.xplane {
+            selected.extend(xplane_data(path, when));
         }
         Ok(selected)
     }
 
     /// The merged database of the providers for a date (or the latest
-    /// data): each data set is read on first use, then kept.
+    /// data), in the order of [`Self::select`]: each data set is read on
+    /// first use, then kept. The open data portal of the FAA is not part of
+    /// it; X-Plane is its source of last resort (see
+    /// [`AirwayDatabase::complete_route`] and [`Self::enrich_route`]): its
+    /// data are read only for the features of a route found nowhere else.
     pub fn database(&self, when: Option<DateTime<Utc>>) -> Result<Arc<AirwayDatabase>, ThrustError> {
-        let selected = self.select(when)?;
-        if selected.is_empty() {
+        Ok(self.database_entry(when)?.1)
+    }
+
+    /// The database of a date, and its key in the databases kept.
+    fn database_entry(&self, when: Option<DateTime<Utc>>) -> Result<(Vec<String>, Arc<AirwayDatabase>), ThrustError> {
+        let all = self.select(when)?;
+        let xplane = all
+            .iter()
+            .find(|s| s.label == crate::data::xplane::LABEL)
+            .map(|s| s.path.clone());
+        let selected: Vec<SelectedSource> = all
+            .into_iter()
+            .filter(|s| ROUTE_LABELS.contains(&s.label.as_str()))
+            .collect();
+        if selected.is_empty() && xplane.is_none() {
             return Err(ThrustError::InvalidData("no AIRAC data configured".to_string()));
         }
-        // aiploader: the editions selected (in `airac`) are part of the key
-        let keys: Vec<String> = selected
-            .iter()
-            .map(|s| format!("{}|{}", s.path.display(), s.airac.as_deref().unwrap_or("")))
-            .collect();
+        let mut keys: Vec<String> = selected.iter().map(key).collect();
+        if let Some(path) = &xplane {
+            keys.push(format!("xplane|{}", path.display()));
+        }
         if let Some(database) = self.merged.lock().expect("lock").get(&keys) {
-            return Ok(database.clone());
+            return Ok((keys, database.clone()));
         }
         let mut sets = Vec::new();
         for (source, key) in selected.iter().zip(&keys) {
@@ -270,9 +653,16 @@ impl AiracSources {
             let database = match cached {
                 Some(database) => database,
                 None => {
-                    let database = Arc::new(match source.family.as_str() {
-                        "aiploader" => AirwayDatabase::from_aiploader(&source.path, when)?,
-                        "faa" => AirwayDatabase::from_nasr(&source.path)?,
+                    let database = Arc::new(match source.label.as_str() {
+                        "aiploader" => {
+                            AirwayDatabase::from_aiploader_without(&source.path, when, &self.excluded("aiploader"))?
+                        }
+                        "faa_nasr" => AirwayDatabase::from_nasr(&source.path)?,
+                        "sia_france" => AirwayDatabase::from_sia_france(&source.path, None)?,
+                        "faa_cifp" => AirwayDatabase::from_cifp(&source.path, None)?,
+                        OPEN_AIXM => {
+                            AirwayDatabase::from_source(&EurocontrolAixm::with_label(&source.path, OPEN_AIXM))?
+                        }
                         _ => AirwayDatabase::new(&source.path)?,
                     });
                     self.read.lock().expect("lock").insert(key.clone(), database.clone());
@@ -282,10 +672,10 @@ impl AiracSources {
             sets.push(database);
         }
         let mut sets = sets.into_iter();
-        let first = sets.next().expect("not empty");
-        let database = match sets.len() {
-            0 => first,
-            _ => {
+        let mut database = match (sets.next(), sets.len()) {
+            (None, _) => Arc::new(AirwayDatabase::default()),
+            (Some(first), 0) => first,
+            (Some(first), _) => {
                 let mut merged = (*first).clone();
                 for other in sets {
                     merged.merge((*other).clone());
@@ -293,8 +683,202 @@ impl AiracSources {
                 Arc::new(merged)
             }
         };
-        self.merged.lock().expect("lock").insert(keys, database.clone());
-        Ok(database)
+        if let Some(path) = xplane {
+            let fallback = self
+                .xplane_fallback
+                .lock()
+                .expect("lock")
+                .entry(path.clone())
+                .or_insert_with(|| Arc::new(XPlaneFallback::new(path)))
+                .clone();
+            Arc::make_mut(&mut database).set_fallback(fallback);
+        }
+        self.merged.lock().expect("lock").insert(keys.clone(), database.clone());
+        Ok((keys, database))
+    }
+
+    /// The segments of a route of field 15 at a date (see
+    /// [`AirwayDatabase::enrich_route_at`]), resolved with the database of
+    /// the date; the features found nowhere are then looked for in X-Plane
+    /// (if given), and only those are added to the database, which keeps
+    /// them.
+    pub fn enrich_route(
+        &self,
+        when: Option<DateTime<Utc>>,
+        elements: Vec<crate::data::field15::Field15Element>,
+        origin: crate::data::eurocontrol::database::Endpoint,
+        destination: crate::data::eurocontrol::database::Endpoint,
+    ) -> Result<Vec<crate::data::eurocontrol::database::ResolvedRouteSegment>, ThrustError> {
+        let (keys, _) = self.database_entry(when)?;
+        let mut merged = self.merged.lock().expect("lock");
+        let database = merged.get_mut(&keys).expect("kept");
+        if database.fallback().is_some() {
+            Arc::make_mut(database).complete_route(&elements, &origin, &destination)?;
+        }
+        Ok(database.enrich_route_at(elements, origin, destination))
+    }
+
+    /// The data of X-Plane of a selection, read once.
+    fn xplane_navdata(&self, path: &Path) -> Result<Arc<XPlaneNavdata>, ThrustError> {
+        if let Some(found) = self.xplane_read.lock().expect("lock").get(path) {
+            return Ok(found.clone());
+        }
+        let data = Arc::new(XPlaneNavdata::open(path)?);
+        self.xplane_read
+            .lock()
+            .expect("lock")
+            .insert(path.to_path_buf(), data.clone());
+        Ok(data)
+    }
+
+    /// The records of a data set selected for a date, read once.
+    pub fn records_of(
+        &self,
+        source: &SelectedSource,
+        when: Option<DateTime<Utc>>,
+    ) -> Result<Arc<Records>, ThrustError> {
+        let key = key(source);
+        if let Some(found) = self.records.lock().expect("lock").get(&key) {
+            return Ok(found.clone());
+        }
+        let path = source.path.as_path();
+        let records = match source.label.as_str() {
+            OPEN_AIXM => crate::data::records::aixm_records(&EurocontrolAixm::with_label(path, OPEN_AIXM))?,
+            "eurocontrol_aixm" | "eaipchina_aixm" => {
+                crate::data::records::aixm_records(crate::data::core::aixm51::open(path, None)?.as_ref())?
+            }
+            "aiploader" => {
+                let editions = crate::data::aiploader::at_without(path, when, &self.excluded("aiploader"))?;
+                let editions: Vec<_> = editions.iter().collect();
+                crate::data::records::edition_records(&editions, "aiploader")
+            }
+            "sia_france" => {
+                let edition = crate::data::sia_france::SiaFranceExport::open(path)?.edition()?;
+                crate::data::records::edition_records(&[&edition], "sia_france")
+            }
+            "faa_nasr" => {
+                let data = crate::data::faa::nasr::parse_resolver_data_from_nasr_bytes(&std::fs::read(path)?)?;
+                Records {
+                    airports: data.airports,
+                    navaids: data.navaids,
+                    airways: data.airways,
+                    airspaces: data.airspaces.iter().filter_map(|a| a.record()).collect(),
+                    procedures: data.procedures,
+                }
+            }
+            "faa_cifp" => crate::data::faa::cifp::Cifp::open(path)?.records(),
+            "faa_arcgis" => {
+                use crate::data::faa::arcgis::{features_values, parse_arcgis_features, read_faa_arcgis_folder};
+                let data = read_faa_arcgis_folder(path)?;
+                let features: Vec<_> = [
+                    &data.airports,
+                    &data.ats_routes,
+                    &data.designated_points,
+                    &data.navaid_components,
+                ]
+                .into_iter()
+                .flat_map(|f| features_values(f))
+                .collect();
+                let dataset = parse_arcgis_features(&features);
+                Records {
+                    airports: dataset.airports,
+                    navaids: dataset.navaids,
+                    airways: dataset.airways,
+                    ..Default::default()
+                }
+            }
+            "xplane" => self.xplane_navdata(path)?.records(),
+            label => return Err(ThrustError::InvalidData(format!("unknown source {label}"))),
+        };
+        let records = Arc::new(records);
+        self.records.lock().expect("lock").insert(key, records.clone());
+        Ok(records)
+    }
+
+    /// The records of every data set selected for a date.
+    fn all_records(&self, when: Option<DateTime<Utc>>) -> Result<Vec<Arc<Records>>, ThrustError> {
+        self.select(when)?
+            .iter()
+            .map(|source| self.records_of(source, when))
+            .collect()
+    }
+
+    /// The navigation points of the providers for a date, merged (see
+    /// [`merge_navpoints`]): one record per point, the official sources
+    /// first, completed by the others (X-Plane only completes the
+    /// frequencies).
+    pub fn navaids(&self, when: Option<DateTime<Utc>>) -> Result<Vec<NavpointRecord>, ThrustError> {
+        let points = self
+            .all_records(when)?
+            .iter()
+            .flat_map(|r| r.navaids.iter().cloned())
+            .collect();
+        Ok(merge_navpoints(points))
+    }
+
+    /// The airports of the providers for a date, merged (see
+    /// [`merge_airports`]).
+    pub fn airports(&self, when: Option<DateTime<Utc>>) -> Result<Vec<AirportRecord>, ThrustError> {
+        let airports = self
+            .all_records(when)?
+            .iter()
+            .flat_map(|r| r.airports.iter().cloned())
+            .collect();
+        Ok(merge_airports(airports))
+    }
+
+    /// The SIDs, STARs and approaches of the providers for a date (of an
+    /// airport, if given), the official sources first: all of them, each
+    /// source with its own records
+    /// ([`crate::data::procedures::resolve_procedures`] selects among them).
+    /// The procedures of X-Plane are read by airport: only with an airport
+    /// (see [`Self::resolve_procedures`] otherwise).
+    pub fn procedures(
+        &self,
+        when: Option<DateTime<Utc>>,
+        airport: Option<&str>,
+    ) -> Result<Vec<ProcedureRecord>, ThrustError> {
+        let of_airport = |p: &ProcedureRecord| {
+            airport.is_none_or(|a| p.airport.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(a.trim())))
+        };
+        let mut out = vec![];
+        for source in self.select(when)? {
+            if source.label == crate::data::xplane::LABEL {
+                if let Some(airport) = airport {
+                    let data = self.xplane_navdata(&source.path)?;
+                    out.extend(data.procedures(airport)?.iter().cloned());
+                }
+                continue;
+            }
+            let records = self.records_of(&source, when)?;
+            out.extend(records.procedures.iter().filter(|p| of_airport(p)).cloned());
+        }
+        Ok(out)
+    }
+
+    /// The procedures of a query for a date (see
+    /// [`crate::data::procedures::resolve_procedures`]), from all the
+    /// providers, the official sources first; those of X-Plane without
+    /// airport from the airports having a procedure of the designator (see
+    /// [`XPlaneNavdata::procedure_airports`]).
+    pub fn resolve_procedures(
+        &self,
+        when: Option<DateTime<Utc>>,
+        query: &crate::data::procedures::ProcedureQuery,
+    ) -> Result<Vec<ProcedureRecord>, ThrustError> {
+        let mut records = vec![];
+        for source in self.select(when)? {
+            if source.label == crate::data::xplane::LABEL {
+                let data = self.xplane_navdata(&source.path)?;
+                match query.airport {
+                    Some(airport) => records.extend(data.procedures(airport)?.iter().cloned()),
+                    None => records.extend(data.procedures_named(query.designator)?),
+                }
+                continue;
+            }
+            records.extend(self.records_of(&source, when)?.procedures.iter().cloned());
+        }
+        Ok(crate::data::procedures::resolve_procedures(&records, query))
     }
 }
 
@@ -333,6 +917,90 @@ mod tests {
         let single = eurocontrol_cycle(&dir.join("AIRAC_2606"), None, None).unwrap();
         assert_eq!(single.airac.as_deref(), Some("2606"));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn point(source: &str, code: &str, type_: &str, latitude: f64, frequency: Option<f64>) -> NavpointRecord {
+        NavpointRecord {
+            code: code.to_string(),
+            identifier: code.to_string(),
+            kind: if type_ == "FIX" { "fix" } else { "navaid" }.to_string(),
+            latitude,
+            longitude: 1.3,
+            point_type: Some(type_.to_string()),
+            frequency,
+            source: source.to_string(),
+            ..Default::default()
+        }
+        .normalized()
+    }
+
+    #[test]
+    fn merged_navpoints() {
+        let points = vec![
+            // X-Plane first: the official sources come first anyway
+            point("xplane", "TOU", "VOR", 43.6808, Some(117.7)),
+            point("xplane", "TOU", "DME", 43.6808, Some(117.7)),
+            point("xplane", "XPL", "NDB", 45., Some(400.)),
+            point("sia_france", "TOU", "VOR", 43.681, None),
+            point("sia_france", "TOU", "DME", 43.681, None),
+            point("faa_cifp", "TOU", "VORTAC", 48.3, Some(112.2)),
+            point("eurocontrol_aixm", "TOU", "VOR/DME", 43.6809, None),
+            // a fix of the same code: apart
+            point("eurocontrol_aixm", "TOU", "FIX", 43.6809, None),
+        ];
+        let merged = merge_navpoints(points);
+        let summary: Vec<_> = merged
+            .iter()
+            .map(|p| {
+                (
+                    p.code.as_str(),
+                    p.source.as_str(),
+                    p.r#type.as_ref().map(|t| t.to_string()),
+                    p.frequency,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                // the official sources first, in their order: the VOR/DME
+                // of EUROCONTROL is the VOR and the DME of the SIA
+                ("TOU", "sia_france", Some("VOR".to_string()), Some(117.7)),
+                ("TOU", "sia_france", Some("DME".to_string()), Some(117.7)),
+                ("TOU", "faa_cifp", Some("VORTAC".to_string()), Some(112.2)),
+                ("TOU", "eurocontrol_aixm", Some("FIX".to_string()), None),
+                ("XPL", "xplane", Some("NDB".to_string()), Some(400.)),
+            ]
+        );
+        // the frequency from X-Plane, the channel derived from it
+        assert_eq!(merged[1].channel.as_deref(), Some("124X"));
+    }
+
+    #[test]
+    fn merged_airports() {
+        let airport = |source: &str, icao: &str, name: Option<&str>, iata: Option<&str>, latitude: f64| AirportRecord {
+            code: icao.to_string(),
+            icao: Some(icao.to_string()),
+            iata: iata.map(String::from),
+            name: name.map(String::from),
+            latitude,
+            longitude: 1.36,
+            region: None,
+            source: source.to_string(),
+        };
+        let merged = merge_airports(vec![
+            airport("xplane", "LFBO", Some("Toulouse Blagnac"), Some("TLS"), 43.63),
+            airport("eurocontrol_aixm", "LFBO", None, None, 43.6293),
+            airport("sia_france", "LFBO", Some("TOULOUSE BLAGNAC"), None, 43.6294),
+            // far away: another airport
+            airport("faa_cifp", "LFBO", Some("ELSEWHERE"), None, 40.),
+        ]);
+        assert_eq!(merged.len(), 2);
+        let lfbo = &merged[0];
+        assert_eq!((lfbo.source.as_str(), lfbo.latitude), ("eurocontrol_aixm", 43.6293));
+        assert_eq!(lfbo.name.as_deref(), Some("TOULOUSE BLAGNAC"));
+        assert_eq!(lfbo.iata.as_deref(), Some("TLS"));
+        assert_eq!(merged[1].name.as_deref(), Some("ELSEWHERE"));
     }
 
     #[test]

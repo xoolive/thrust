@@ -128,9 +128,10 @@ fn fetch_geojson(dataset_id: &str) -> Result<Vec<FaaFeature>, ThrustError> {
 }
 
 /// Downloads the datasets of the FAA ArcGIS Open Data platform into a
-/// folder (created if needed), one GeoJSON file each (see
-/// [`ARCGIS_DATASETS`]), replacing the files there; returns their paths.
-/// Requires the feature `net`.
+/// folder (created if needed), one GeoJSON file each compressed with
+/// Zstandard (`faa_airports.json.zst`, see [`ARCGIS_DATASETS`]), replacing
+/// the files there (and an uncompressed `.json` of the same dataset);
+/// returns their paths. Requires the feature `net`.
 pub fn download_faa_arcgis<P: AsRef<std::path::Path>>(folder: P) -> Result<Vec<std::path::PathBuf>, ThrustError> {
     #[cfg(not(all(feature = "net", not(target_arch = "wasm32"))))]
     {
@@ -145,18 +146,46 @@ pub fn download_faa_arcgis<P: AsRef<std::path::Path>>(folder: P) -> Result<Vec<s
         let mut written = Vec::new();
         for (name, dataset) in ARCGIS_DATASETS {
             let bytes = fetch_geojson_bytes(dataset)?;
-            let path = folder.join(name);
-            let partial = folder.join(format!("{name}.part"));
-            std::fs::write(&partial, &bytes)?;
+            let compressed = ruzstd::encoding::compress_to_vec(&bytes[..], ruzstd::encoding::CompressionLevel::Fastest);
+            let path = folder.join(format!("{name}.zst"));
+            let partial = folder.join(format!("{name}.zst.part"));
+            std::fs::write(&partial, &compressed)?;
             std::fs::rename(&partial, &path)?;
+            let plain = folder.join(name);
+            if plain.exists() {
+                std::fs::remove_file(plain)?;
+            }
             written.push(path);
         }
         Ok(written)
     }
 }
 
+/// Reads one GeoJSON file of a folder written by [`download_faa_arcgis`]
+/// (`faa_airports.json`): compressed with Zstandard (`.json.zst`), else as
+/// is; `None` if neither is there.
+pub fn read_faa_arcgis_file<P: AsRef<std::path::Path>>(folder: P, name: &str) -> Result<Option<Value>, ThrustError> {
+    let folder = folder.as_ref();
+    let compressed = folder.join(format!("{name}.zst"));
+    let path = folder.join(name);
+    if compressed.exists() {
+        let file = std::io::BufReader::new(std::fs::File::open(&compressed)?);
+        let decoder = ruzstd::decoding::StreamingDecoder::new(file)
+            .map_err(|e| ThrustError::from(format!("{}: {e}", compressed.display())))?;
+        Ok(Some(serde_json::from_reader(std::io::BufReader::new(decoder))?))
+    } else if path.exists() {
+        Ok(Some(serde_json::from_reader(std::io::BufReader::new(
+            std::fs::File::open(path)?,
+        ))?))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Reads the datasets of the FAA ArcGIS Open Data platform written in a
-/// folder by [`download_faa_arcgis`] (each file is optional).
+/// folder by [`download_faa_arcgis`] (each file is optional): the file
+/// compressed with Zstandard (`faa_airports.json.zst`), else the GeoJSON
+/// file itself (`faa_airports.json`).
 pub fn read_faa_arcgis_folder<P: AsRef<std::path::Path>>(folder: P) -> Result<FaaOpenData, ThrustError> {
     let folder = folder.as_ref();
     if !folder.is_dir() {
@@ -166,13 +195,9 @@ pub fn read_faa_arcgis_folder<P: AsRef<std::path::Path>>(folder: P) -> Result<Fa
         )));
     }
     let read = |name: &str| -> Result<Vec<FaaFeature>, ThrustError> {
-        let path = folder.join(name);
-        if !path.exists() {
-            return Ok(vec![]);
-        }
-        let file = std::io::BufReader::new(std::fs::File::open(path)?);
-        let payload: Value = serde_json::from_reader(file)?;
-        Ok(geojson_features(&payload))
+        Ok(read_faa_arcgis_file(folder, name)?
+            .map(|payload| geojson_features(&payload))
+            .unwrap_or_default())
     };
     Ok(FaaOpenData {
         airports: read("faa_airports.json")?,
@@ -729,5 +754,31 @@ mod flight_level_tests {
         assert_eq!(arcgis_flight_level(&p, "UPPER"), None);
         assert_eq!(arcgis_flight_level(&p, "LOWER"), Some(180.0));
         assert_eq!(arcgis_flight_level(&json!({"UPPER_VAL": -9998}), "UPPER"), None);
+    }
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use super::read_faa_arcgis_folder;
+
+    const POINTS: &str = r#"{"type": "FeatureCollection", "features": [
+        {"type": "Feature", "properties": {"IDENT": "BOSOX"},
+         "geometry": {"type": "Point", "coordinates": [-71.0, 42.3]}}]}"#;
+
+    #[test]
+    fn compressed_or_plain_files() {
+        let folder = std::env::temp_dir().join(format!("thrust-arcgis-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        // compressed with Zstandard, as written by download_faa_arcgis
+        let compressed =
+            ruzstd::encoding::compress_to_vec(POINTS.as_bytes(), ruzstd::encoding::CompressionLevel::Fastest);
+        std::fs::write(folder.join("faa_designated_points.json.zst"), compressed).unwrap();
+        // a plain GeoJSON file is read too
+        std::fs::write(folder.join("faa_airports.json"), POINTS).unwrap();
+        let data = read_faa_arcgis_folder(&folder).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(data.designated_points.len(), 1);
+        assert_eq!(data.airports.len(), 1);
+        assert!(data.ats_routes.is_empty());
     }
 }

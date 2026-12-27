@@ -76,7 +76,8 @@ impl Constraint {
 
 /// A leg of a procedure: the point it ends at (`fix`, `fix_kind`,
 /// `latitude`, `longitude`; none for a leg ending at an altitude) and its
-/// attributes when the source publishes them.
+/// attributes when the source publishes them (in ARINC 424, also the
+/// recommended `navaid`, `theta` and `rho`, the `vertical_angle`).
 #[pyclass(get_all, frozen)]
 #[derive(Debug, Clone)]
 pub struct ProcedureLeg {
@@ -98,6 +99,10 @@ pub struct ProcedureLeg {
     radius: Option<f64>,
     time: Option<f64>,
     remarks: Option<String>,
+    navaid: Option<String>,
+    theta: Option<f64>,
+    rho: Option<f64>,
+    vertical_angle: Option<f64>,
 }
 
 impl From<&core::ProcedureLeg> for ProcedureLeg {
@@ -121,6 +126,10 @@ impl From<&core::ProcedureLeg> for ProcedureLeg {
             radius: leg.radius,
             time: leg.time,
             remarks: leg.remarks.clone(),
+            navaid: leg.navaid.clone(),
+            theta: leg.theta,
+            rho: leg.rho,
+            vertical_angle: leg.vertical_angle,
         }
     }
 }
@@ -164,6 +173,10 @@ impl ProcedureLeg {
         d.set_item("radius", self.radius)?;
         d.set_item("time", self.time)?;
         d.set_item("remarks", &self.remarks)?;
+        d.set_item("navaid", &self.navaid)?;
+        d.set_item("theta", self.theta)?;
+        d.set_item("rho", self.rho)?;
+        d.set_item("vertical_angle", self.vertical_angle)?;
         Ok(d.into())
     }
 }
@@ -355,7 +368,7 @@ procedure_methods!(NasrProceduresSource, {
 });
 
 /// The SIDs and STARs of the archives of aiploader in a folder
-/// (`<root>/<country>/<date>.tar.zst`), in effect at `when`, for one country
+/// (`<root>/<region>/<country>/<date>.tar.zst`), in effect at `when`, for one country
 /// if given: their legs with all their attributes.
 #[pyclass]
 pub struct AiploaderProceduresSource {
@@ -375,6 +388,30 @@ procedure_methods!(AiploaderProceduresSource, {
     }
 });
 
+/// The SIDs and STARs of the CIFP of the FAA (`CIFP_YYMMDD.zip`,
+/// `FAACIFP18`, or a folder of archives: the one in effect at `when`):
+/// their legs with all their attributes, placed on the points of the same
+/// file, the runways of their bodies, their transitions.
+#[pyclass]
+pub struct CifpProceduresSource {
+    procedures: Vec<core::ProcedureRecord>,
+    #[pyo3(get)]
+    airac: Option<String>,
+}
+
+procedure_methods!(CifpProceduresSource, {
+    #[new]
+    #[pyo3(signature = (path, when=None))]
+    fn new(path: PathBuf, when: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        let when = crate::airac::when_arg(when)?;
+        let cifp = thrust::data::faa::cifp::open(&path, when).map_err(os_error)?;
+        Ok(Self {
+            procedures: cifp.procedures(),
+            airac: cifp.airac,
+        })
+    }
+});
+
 pub fn init(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     let m = PyModule::new(py, "procedures")?;
     m.add_class::<Constraint>()?;
@@ -384,5 +421,6 @@ pub fn init(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     m.add_class::<DdrProceduresSource>()?;
     m.add_class::<NasrProceduresSource>()?;
     m.add_class::<AiploaderProceduresSource>()?;
+    m.add_class::<CifpProceduresSource>()?;
     Ok(m)
 }

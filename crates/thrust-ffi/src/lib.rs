@@ -1,6 +1,8 @@
 //! Swift bindings (UniFFI) for thrust: a resolver of flight plan routes on
 //! the AIRAC data of several providers (EUROCONTROL, the AIP data set of
-//! China), as the resolver of the traffic library in Python.
+//! China, aiploader, the SIA, the FAA, X-Plane), as the resolver of the
+//! traffic library in Python, and the navaids and airports of these
+//! providers, merged.
 //!
 //! The application says where the data of each provider is; for the date of
 //! a flight, the cycle of each provider is selected, read on first use (then
@@ -14,6 +16,7 @@ use thrust::data::eurocontrol::database::{ResolvedPoint, ResolvedRoute, Resolved
 use thrust::data::field15::{Connector, Field15Element, Field15Parser, Point as FiledPoint};
 use thrust::data::oceanic::{expand_tracks, OceanicTrack};
 use thrust::data::sources::{AiracSources, SelectedSource};
+use thrust::data::{core::aixm51::dataset::AirportRecord, navaid::NavpointRecord};
 
 uniffi::setup_scaffolding!();
 
@@ -99,12 +102,107 @@ impl Segment {
     }
 }
 
+/// A navaid (VOR, DME, TACAN, NDB, ILS…), merged from the providers: the
+/// record of the best source (the official ones first), completed by the
+/// others (X-Plane completes the frequency, the elevation and the range).
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct Navaid {
+    /// The code to look the navaid up with (`CGN`).
+    pub code: String,
+    pub name: Option<String>,
+    pub latitude: f64,
+    pub longitude: f64,
+    /// `VOR`, `VOR/DME`, `VORTAC`, `TACAN`, `DME`, `NDB`, `ILS/DME`…
+    pub r#type: Option<String>,
+    /// The type as published by the source (`VOR_DME`, `DME`…).
+    pub point_type: Option<String>,
+    /// MHz, or kHz for an NDB; for a DME or a TACAN, the paired VHF
+    /// frequency.
+    pub frequency: Option<f64>,
+    /// The channel of a DME or a TACAN (`82Y`).
+    pub channel: Option<String>,
+    /// The operational status, as published (`OPERATIONAL IFR`,
+    /// `SHUTDOWN`…).
+    pub status: Option<String>,
+    /// The hours of service, as published (`H24`, `HO`).
+    pub hours: Option<String>,
+    /// Whether it is in service, if known.
+    pub in_service: Option<bool>,
+    /// The declination of the station (the zero radial of a VOR from true
+    /// north), degrees east positive.
+    pub declination: Option<f64>,
+    /// The magnetic variation at the navaid, degrees east positive.
+    pub magnetic_variation: Option<f64>,
+    /// Feet.
+    pub elevation: Option<f64>,
+    /// Nautical miles (as X-Plane publishes it: 130 en route, 40, 25).
+    pub range: Option<f64>,
+    /// The ICAO region (`LF`).
+    pub region: Option<String>,
+    /// The source of the record (`sia_france`, `eurocontrol_aixm`,
+    /// `xplane`…).
+    pub source: String,
+}
+
+impl From<NavpointRecord> for Navaid {
+    fn from(record: NavpointRecord) -> Self {
+        Navaid {
+            code: record.code,
+            name: record.name,
+            latitude: record.latitude,
+            longitude: record.longitude,
+            r#type: record.r#type.map(|t| t.to_string()),
+            point_type: record.point_type,
+            frequency: record.frequency,
+            channel: record.channel,
+            status: record.status,
+            hours: record.hours,
+            in_service: record.in_service,
+            declination: record.declination,
+            magnetic_variation: record.magnetic_variation,
+            elevation: record.elevation,
+            range: record.range,
+            region: record.region,
+            source: record.source,
+        }
+    }
+}
+
+/// An airport, merged from the providers.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct Airport {
+    pub code: String,
+    pub icao: Option<String>,
+    pub iata: Option<String>,
+    pub name: Option<String>,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub region: Option<String>,
+    pub source: String,
+}
+
+impl From<AirportRecord> for Airport {
+    fn from(record: AirportRecord) -> Self {
+        Airport {
+            code: record.code,
+            icao: record.icao,
+            iata: record.iata,
+            name: record.name,
+            latitude: record.latitude,
+            longitude: record.longitude,
+            region: record.region,
+            source: record.source,
+        }
+    }
+}
+
 /// The data of a provider selected for a date.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct Source {
-    /// `eurocontrol` or `eaipchina`.
+    /// `eurocontrol`, `eaipchina`, `aiploader`, `sia`, `faa`, `xplane`…
     pub family: String,
-    /// `eurocontrol_aixm` or `eaipchina_aixm`.
+    /// `eurocontrol_aixm`, `eaipchina_aixm`, `sia_france`, `faa_nasr`,
+    /// `faa_cifp`, `faa_arcgis`, `xplane`…
     pub label: String,
     /// The folder or archive read.
     pub path: String,
@@ -211,7 +309,7 @@ impl Resolver {
         self.sources.write().expect("lock").set_eaipchina(path);
     }
 
-    /// The archives of aiploader (`<root>/<country>/<date>.tar.zst`: Japan,
+    /// The archives of aiploader (`<root>/<region>/<country>/<date>.tar.zst`: Japan,
     /// Korea, Kazakhstan, Uzbekistan, Turkmenistan…).
     pub fn aiploader(&self, path: String) {
         self.sources.write().expect("lock").set_aiploader(path);
@@ -223,10 +321,59 @@ impl Resolver {
         self.sources.write().expect("lock").set_nasr(path);
     }
 
+    /// The exports of the SIA (France): a zip
+    /// (`export_xml_bd_sia_<date>-v<NN>.zip`), or a folder of them.
+    pub fn sia_france(&self, path: String) {
+        self.sources.write().expect("lock").set_sia_france(path);
+    }
+
+    /// The CIFP of the FAA: an archive (`CIFP_YYMMDD.zip`), `FAACIFP18`, or
+    /// a folder of archives.
+    pub fn cifp(&self, path: String) {
+        self.sources.write().expect("lock").set_cifp(path);
+    }
+
+    /// The layers of the open data portal of the FAA, in a folder (not by
+    /// cycle).
+    pub fn arcgis(&self, path: String) {
+        self.sources.write().expect("lock").set_arcgis(path);
+    }
+
+    /// The navigation data of X-Plane: a folder or a zip archive, or a
+    /// folder of them named after their cycle. An open source: it completes
+    /// the navaids of the others (frequency, elevation, range), and the
+    /// routes found nowhere else.
+    pub fn xplane(&self, path: String) {
+        self.sources.write().expect("lock").set_xplane(path);
+    }
+
+    /// The AIXM 5.1 data sets some countries publish, in the layout of
+    /// EUROCONTROL: `<path>/<country>/AIRAC_2613/AirportHeliport.BASELINE.zip`.
+    pub fn open_aixm(&self, path: String) {
+        self.sources.write().expect("lock").set_open_aixm(path);
+    }
+
+    /// Leaves aside some countries of a provider by countries (`aiploader`,
+    /// `open_aixm`): the names of their folders (`japan`, `uk`), in place of
+    /// those left aside before.
+    pub fn exclude_countries(&self, label: String, countries: Vec<String>) {
+        self.sources
+            .write()
+            .expect("lock")
+            .set_excluded_countries(&label, countries);
+    }
+
     /// North Atlantic Tracks: a folder of JSON files, one per date
     /// (`2025-09-14.json`), to expand the tracks of the routes (`NATD`).
     pub fn nat(&self, path: String) {
         *self.nat.write().expect("lock") = Some(path.into());
+    }
+
+    /// A cycle missing (AIRAC 2611 on 15 November 2026): the following one
+    /// if closer in time (2612, from 26 November), rather than the latest
+    /// one before (2606). For the whole process; off by default.
+    pub fn closest_cycle(&self, closest: bool) {
+        thrust::data::airac::set_closest_cycle(closest);
     }
 
     /// The data of each provider for a date (seconds since 1970, UTC), or
@@ -241,6 +388,25 @@ impl Resolver {
     pub fn load(&self, when: Option<f64>) -> Result<(), ThrustError> {
         self.sources.read().expect("lock").database(date(when))?;
         Ok(())
+    }
+
+    /// The navaids of the providers in effect at a date (seconds since 1970,
+    /// UTC), or of the latest data, merged: one per station (a VOR/DME
+    /// may be published as a VOR and a DME at the same place).
+    pub fn navaids(&self, when: Option<f64>) -> Result<Vec<Navaid>, ThrustError> {
+        let points = self.sources.read().expect("lock").navaids(date(when))?;
+        Ok(points
+            .into_iter()
+            .filter(|p| p.kind == "navaid")
+            .map(Navaid::from)
+            .collect())
+    }
+
+    /// The airports of the providers in effect at a date, or of the latest
+    /// data, merged.
+    pub fn airports(&self, when: Option<f64>) -> Result<Vec<Airport>, ThrustError> {
+        let airports = self.sources.read().expect("lock").airports(date(when))?;
+        Ok(airports.into_iter().map(Airport::from).collect())
     }
 
     /// The segments of a field 15 route (with or without its speed and

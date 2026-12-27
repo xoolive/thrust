@@ -63,6 +63,9 @@ fn parse_airac_code(airac_code: &str) -> Result<(i32, u32), ThrustError> {
 /// latest version; without `when`, the latest one. Before them all, the
 /// earliest one, with `in_effect` false. `None` only without entries.
 ///
+/// With [`set_closest_cycle`], an edition more than a cycle old may give way
+/// to the following one, closer in time (`in_effect` false then).
+///
 /// This is the one rule to choose an edition of a collection of files
 /// (AIRAC cycles of EUROCONTROL, archives of China, exports of the SIA,
 /// NASR subscriptions, editions of aiploader).
@@ -71,16 +74,74 @@ pub fn select<T>(
     when: Option<DateTime<Utc>>,
     effective: impl Fn(&T) -> Option<DateTime<Utc>>,
 ) -> Option<Selected<'_, T>> {
+    select_with(entries, when, effective, closest_cycle())
+}
+
+/// [`select`], with the closest rule or not.
+pub fn select_with<T>(
+    entries: &[T],
+    when: Option<DateTime<Utc>>,
+    effective: impl Fn(&T) -> Option<DateTime<Utc>>,
+    closest: bool,
+) -> Option<Selected<'_, T>> {
     let Some(when) = when else {
         return entries.last().map(|entry| Selected { entry, in_effect: true });
     };
-    match entries.iter().rfind(|e| effective(e).is_some_and(|t| t <= when)) {
-        Some(entry) => Some(Selected { entry, in_effect: true }),
+    let before = entries.iter().rposition(|e| effective(e).is_some_and(|t| t <= when));
+    if closest {
+        // An entry effective for more than a cycle may have been replaced
+        // by one missing here: the next one, if closer to `when` than the
+        // end of the cycle of this one.
+        let cycle = chrono::Duration::days(28);
+        // its latest version
+        let start = before.map_or(0, |i| i + 1);
+        let after = entries[start..]
+            .iter()
+            .position(|e| effective(e).is_some_and(|t| t > when))
+            .map(|i| {
+                let t = effective(&entries[start + i]);
+                let same = entries[start + i..].iter().take_while(|e| effective(e) == t).count();
+                &entries[start + i + same - 1]
+            });
+        let late = before
+            .and_then(|i| effective(&entries[i]))
+            .map(|t| when - (t + cycle))
+            .filter(|late| *late > chrono::Duration::zero());
+        if let (Some(late), Some(entry)) = (late, after) {
+            if effective(entry).is_some_and(|t| t - when < late) {
+                return Some(Selected {
+                    entry,
+                    in_effect: false,
+                });
+            }
+        }
+    }
+    match before {
+        Some(i) => Some(Selected {
+            entry: &entries[i],
+            in_effect: true,
+        }),
         None => entries.first().map(|entry| Selected {
             entry,
             in_effect: false,
         }),
     }
+}
+
+static CLOSEST_CYCLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether [`select`] may choose the edition following the one in effect,
+/// when that one is more than a cycle (28 days) old and the following one
+/// closer in time: an edition missing in between (AIRAC 2611 missing on 15
+/// November 2026: 2612, from 26 November, rather than 2606). Off by default.
+/// For the whole process.
+pub fn set_closest_cycle(closest: bool) {
+    CLOSEST_CYCLE.store(closest, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`set_closest_cycle`].
+pub fn closest_cycle() -> bool {
+    CLOSEST_CYCLE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// An entry chosen by [`select`].
@@ -134,6 +195,25 @@ mod tests {
         let before = select(&entries, Some(day("2025-01-01")), |e| Some(day(e))).unwrap();
         assert!(!before.in_effect);
         assert!(select::<&str>(&[], None, |_| None).is_none());
+    }
+
+    #[test]
+    fn select_closest() {
+        let day = |d| day_start(NaiveDate::parse_from_str(d, "%Y-%m-%d").unwrap());
+        // 2611 (2026-10-29) missing
+        let entries = ["2026-06-11", "2026-11-26", "2026-11-26", "2026-12-24"];
+        let pick = |when: &'static str, closest: bool| {
+            let s = select_with(&entries, Some(day(when)), |e| Some(day(e)), closest).unwrap();
+            (
+                entries.iter().position(|e| std::ptr::eq(e, s.entry)).unwrap(),
+                s.in_effect,
+            )
+        };
+        assert_eq!(pick("2026-11-15", false), (0, true));
+        assert_eq!(pick("2026-11-15", true), (2, false)); // 2612, its latest version
+        assert_eq!(pick("2026-06-20", true), (0, true)); // within its cycle
+        assert_eq!(pick("2026-07-20", true), (0, true)); // closer to its end
+        assert_eq!(pick("2026-12-01", true), (2, true));
     }
 
     #[test]

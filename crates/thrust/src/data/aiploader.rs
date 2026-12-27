@@ -3,7 +3,7 @@
 //! (Japan, Korea, Kazakhstan…).
 //!
 //! One archive per country and edition, named after its effective date:
-//! `<root>/<country>/<YYYY-MM-DD>.tar.zst`, a tar archive compressed with
+//! `<root>/<region>/<country>/<YYYY-MM-DD>.tar.zst`, a tar archive compressed with
 //! Zstandard holding one JSON file per table, each optional:
 //! `manifest.json`, `points.json`, `airports.json`, `routes.json`,
 //! `procedures.json`, `airspaces.json`.
@@ -67,6 +67,9 @@ pub struct Point {
     /// The hours of service of a navaid (`H24`)
     #[serde(default)]
     pub hours: Option<String>,
+    /// The declination of a navaid, in degrees (east positive)
+    #[serde(default)]
+    pub declination: Option<f64>,
     /// The use of a navaid (`ALL`, `ENROUTE`, `TERMINAL`)
     #[serde(default)]
     pub usage: Option<String>,
@@ -252,6 +255,7 @@ impl Procedure {
                     radius: first_number(&leg.radius),
                     time: first_number(&leg.time),
                     remarks: leg.remarks.clone().filter(|r| !r.trim().is_empty()),
+                    ..Default::default()
                 }
             })
             .collect();
@@ -564,32 +568,58 @@ fn read_from(reader: impl Read, path: &Path, tables: Option<&[&str]>) -> Result<
 }
 
 /// The editions in a folder, by country: effective date and path, in order,
-/// from the names of the files only.
+/// from the names of the files only. The first level of folders, the regions
+/// (`asia`, `eurocontrol`), is not part of the name of the country; a country
+/// right under the root (the former layout) is read too.
 pub fn editions(root: &Path) -> BTreeMap<String, Vec<(String, PathBuf)>> {
     let mut found: BTreeMap<String, Vec<(String, PathBuf)>> = BTreeMap::new();
-    let Ok(countries) = std::fs::read_dir(root) else {
-        return found;
-    };
-    for country in countries.flatten().filter(|e| e.path().is_dir()) {
-        let Ok(files) = std::fs::read_dir(country.path()) else {
-            continue;
+    let mut add = |country: &Path| -> bool {
+        let archives = archives(country);
+        let Some(name) = country.file_name().filter(|_| !archives.is_empty()) else {
+            return false;
         };
-        for file in files.flatten() {
-            let name = file.file_name().to_string_lossy().to_string();
-            if let Some(date) = name.strip_suffix(".tar.zst") {
-                if chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok() {
-                    found
-                        .entry(country.file_name().to_string_lossy().to_string())
-                        .or_default()
-                        .push((date.to_string(), file.path()));
-                }
+        found
+            .entry(name.to_string_lossy().to_string())
+            .or_default()
+            .extend(archives);
+        true
+    };
+    for region in folders(root) {
+        if !add(&region) {
+            for country in folders(&region) {
+                add(&country);
             }
         }
     }
     for list in found.values_mut() {
         list.sort();
+        list.dedup_by(|a, b| a.0 == b.0); // a country in both layouts
     }
     found
+}
+
+/// The folders in a folder.
+fn folders(path: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return vec![];
+    };
+    entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()
+}
+
+/// The archives in the folder of a country: effective date and path.
+fn archives(country: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(files) = std::fs::read_dir(country) else {
+        return vec![];
+    };
+    files
+        .flatten()
+        .filter_map(|file| {
+            let name = file.file_name().to_string_lossy().to_string();
+            let date = name.strip_suffix(".tar.zst")?;
+            chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
+            Some((date.to_string(), file.path()))
+        })
+        .collect()
 }
 
 /// The editions to use at a time (now if `None`): for each country and
@@ -598,6 +628,15 @@ pub fn editions(root: &Path) -> BTreeMap<String, Vec<(String, PathBuf)>> {
 /// each edition used.
 pub fn at(root: &Path, when: Option<DateTime<Utc>>) -> Result<Vec<Edition>, ThrustError> {
     at_country(root, when, None)
+}
+
+/// As [`at`], without the countries named (the names of their folders).
+pub fn at_without(
+    root: &Path,
+    when: Option<DateTime<Utc>>,
+    excluded: &BTreeSet<String>,
+) -> Result<Vec<Edition>, ThrustError> {
+    at_tables_without(root, when, None, &["airports", "routes", "procedures"], excluded)
 }
 
 /// As [`at`], for one country only (the name of its folder) if given.
@@ -628,6 +667,17 @@ pub fn at_tables(
     country: Option<&str>,
     tables: &[&str],
 ) -> Result<Vec<Edition>, ThrustError> {
+    at_tables_without(root, when, country, tables, &BTreeSet::new())
+}
+
+/// As [`at_tables`], without the countries named.
+fn at_tables_without(
+    root: &Path,
+    when: Option<DateTime<Utc>>,
+    country: Option<&str>,
+    tables: &[&str],
+    excluded: &BTreeSet<String>,
+) -> Result<Vec<Edition>, ThrustError> {
     let navigation = tables
         .iter()
         .any(|t| ["airports", "routes", "procedures", "points"].contains(t));
@@ -642,7 +692,7 @@ pub fn at_tables(
     let day = when.unwrap_or_else(now).format("%Y-%m-%d").to_string();
     let mut result = vec![];
     for (name, available) in editions(root) {
-        if country.is_some_and(|c| c != name) {
+        if country.is_some_and(|c| c != name) || excluded.contains(&name) {
             continue;
         }
         let mut order: Vec<&(String, PathBuf)> = available.iter().filter(|(d, _)| *d <= day).rev().collect();
@@ -683,10 +733,20 @@ impl AirwayDatabase {
     /// The database of the archives of aiploader in a folder, in effect at a
     /// time (now if `None`).
     pub fn from_aiploader(root: &Path, when: Option<DateTime<Utc>>) -> Result<Self, ThrustError> {
+        Self::from_aiploader_without(root, when, &BTreeSet::new())
+    }
+
+    /// As [`Self::from_aiploader`], without the countries named (the names
+    /// of their folders).
+    pub fn from_aiploader_without(
+        root: &Path,
+        when: Option<DateTime<Utc>>,
+        excluded: &BTreeSet<String>,
+    ) -> Result<Self, ThrustError> {
         // one database per edition, merged: the points of the same name at
         // the borders (OTBOR in Turkmenistan and Uzbekistan) are one point
         let mut database = AirwayDatabase::default();
-        for edition in at(root, when)? {
+        for edition in at_without(root, when, excluded)? {
             let mut other = AirwayDatabase::default();
             other.add_edition(&edition);
             database.merge(other);
@@ -820,6 +880,32 @@ mod tests {
 
     fn manifest(country: &str, effective: &str, tables: &str) -> String {
         format!(r#"{{"format": 1, "country": "{country}", "effective": "{effective}", "tables": {tables}}}"#)
+    }
+
+    #[test]
+    fn editions_by_region() {
+        let folder = std::env::temp_dir().join(format!("thrust-aiploader-regions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let content = |country: &str, day: &str| manifest(country, day, "{}");
+        for (path, country, day) in [
+            ("asia/korea", "korea", "2026-12-10"),
+            ("asia/korea", "korea", "2026-12-23"),
+            ("asia/korea/old", "korea", "2026-11-26"), // not a country
+            ("eurocontrol/latvia", "latvia", "2026-11-26"),
+            ("japan", "japan", "2026-11-26"), // the former layout
+        ] {
+            archive(&folder, path, day, &[("manifest", &content(country, day))]);
+        }
+        let found: Vec<_> = editions(&folder)
+            .into_iter()
+            .map(|(country, list)| (country, list.len()))
+            .collect();
+        let expected = [("japan", 1), ("korea", 2), ("latvia", 1)];
+        assert_eq!(found, expected.map(|(c, n)| (c.to_string(), n)));
+        assert!(editions(&folder)["korea"][1]
+            .1
+            .ends_with("asia/korea/2026-12-23.tar.zst"));
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::ThrustError;
 
+use super::geometry::{href, parse_positions};
 use super::{find_node, read_text, xml_reader, AixmSource};
 
 /// The feature types needed to build a data set.
@@ -229,18 +230,27 @@ fn parse_aixm_designated_points(source: &dyn AixmSource) -> Result<NavpointsWith
 
 /// The radio fields of a navaid equipment (VOR, DME, NDB, TACAN,
 /// Localizer features of AIXM 5.1): its frequency (MHz, kHz for an NDB)
-/// and channel.
+/// and channel, its position, its declination and magnetic variation.
 #[derive(Debug, Default, Clone)]
 struct Equipment {
+    /// The rank of its type in [`EQUIPMENT`]
+    rank: usize,
     frequency: Option<f64>,
     channel: Option<String>,
+    position: Option<(f64, f64)>,
+    declination: Option<f64>,
+    magnetic_variation: Option<f64>,
 }
+
+/// The types of equipment, the one giving its position to a navaid without
+/// one first (the localizer of an ILS before its DME).
+const EQUIPMENT: [&str; 5] = ["VOR", "NDB", "TACAN", "Localizer", "DME"];
 
 /// The equipment features of a source, by identifier (none when the source
 /// has none: EUROCONTROL publishes the navaids only).
 fn parse_aixm_equipment(source: &dyn AixmSource) -> Result<HashMap<String, Equipment>, ThrustError> {
     let mut out = HashMap::new();
-    for feature in ["VOR", "DME", "NDB", "TACAN", "Localizer"] {
+    for (rank, feature) in EQUIPMENT.into_iter().enumerate() {
         if !source.has(feature) {
             continue;
         }
@@ -249,7 +259,10 @@ fn parse_aixm_equipment(source: &dyn AixmSource) -> Result<HashMap<String, Equip
             let mut reader = xml_reader(document);
             while find_node(&mut reader, vec![QName(tag.as_str())], None).is_ok() {
                 let mut identifier = String::new();
-                let mut equipment = Equipment::default();
+                let mut equipment = Equipment {
+                    rank,
+                    ..Default::default()
+                };
                 let mut ghost = None;
                 while let Ok(node) = find_node(
                     &mut reader,
@@ -258,6 +271,9 @@ fn parse_aixm_equipment(source: &dyn AixmSource) -> Result<HashMap<String, Equip
                         QName("aixm:frequency"),
                         QName("aixm:ghostFrequency"),
                         QName("aixm:channel"),
+                        QName("aixm:declination"),
+                        QName("aixm:magneticVariation"),
+                        QName("gml:pos"),
                     ],
                     Some(QName(tag.as_str())),
                 ) {
@@ -278,6 +294,11 @@ fn parse_aixm_equipment(source: &dyn AixmSource) -> Result<HashMap<String, Equip
                         QName("aixm:frequency") => equipment.frequency = value(),
                         QName("aixm:ghostFrequency") => ghost = value(),
                         QName("aixm:channel") => equipment.channel = crate::data::navaid::parse_channel(&text),
+                        QName("aixm:declination") => equipment.declination = text.trim().parse().ok(),
+                        QName("aixm:magneticVariation") => equipment.magnetic_variation = text.trim().parse().ok(),
+                        QName("gml:pos") if equipment.position.is_none() => {
+                            equipment.position = parse_positions(&text).first().copied();
+                        }
                         _ => {}
                     }
                 }
@@ -303,8 +324,7 @@ fn parse_aixm_navaids(source: &dyn AixmSource) -> Result<NavpointsWithRefIndex, 
             let mut designator = None;
             let mut description = None;
             let mut point_type = None;
-            let mut latitude = 0.0_f64;
-            let mut longitude = 0.0_f64;
+            let mut position: Option<(f64, f64)> = None;
             let mut components: Vec<String> = Vec::new();
             let mut status = None;
             let mut hours = None;
@@ -327,10 +347,7 @@ fn parse_aixm_navaids(source: &dyn AixmSource) -> Result<NavpointsWithRefIndex, 
                     QName("aixm:type") => point_type = Some(read_text(&mut reader, node.name)?),
                     QName("aixm:name") => description = Some(read_text(&mut reader, node.name)?),
                     QName("aixm:theNavaidEquipment") => {
-                        if let Some(href) = node.attributes.get("xlink:href") {
-                            let id = href.rsplit(':').next().unwrap_or(href).trim_start_matches('#');
-                            components.push(id.to_string());
-                        }
+                        components.extend(href(&node));
                     }
                     QName("aixm:NavaidOperationalStatus") => {
                         while let Ok(inner) = find_node(
@@ -348,14 +365,8 @@ fn parse_aixm_navaids(source: &dyn AixmSource) -> Result<NavpointsWithRefIndex, 
                     }
                     QName("aixm:ElevatedPoint") => {
                         while let Ok(pos) = find_node(&mut reader, vec![QName("gml:pos")], Some(node.name)) {
-                            let coords: Vec<f64> = read_text(&mut reader, pos.name)?
-                                .split_whitespace()
-                                .filter_map(|s| s.parse::<f64>().ok())
-                                .collect();
-                            if coords.len() == 2 {
-                                latitude = coords[0];
-                                longitude = coords[1];
-                            }
+                            let text = read_text(&mut reader, pos.name)?;
+                            position = parse_positions(&text).first().copied().or(position);
                         }
                     }
                     _ => {}
@@ -364,7 +375,12 @@ fn parse_aixm_navaids(source: &dyn AixmSource) -> Result<NavpointsWithRefIndex, 
 
             if let Some(code) = designator {
                 let upper = code.to_uppercase();
-                let parts: Vec<&Equipment> = components.iter().filter_map(|id| equipment.get(id)).collect();
+                let mut parts: Vec<&Equipment> = components.iter().filter_map(|id| equipment.get(id)).collect();
+                parts.sort_by_key(|p| p.rank);
+                // the ILS of the United Kingdom have no position of their own
+                let (latitude, longitude) = position
+                    .or_else(|| parts.iter().find_map(|p| p.position))
+                    .unwrap_or_default();
                 out.push(
                     NavpointRecord {
                         code: upper.clone(),
@@ -382,6 +398,8 @@ fn parse_aixm_navaids(source: &dyn AixmSource) -> Result<NavpointsWithRefIndex, 
                             .chain(parts.iter())
                             .find_map(|p| p.frequency),
                         channel: parts.iter().find_map(|p| p.channel.clone()),
+                        declination: parts.iter().find_map(|p| p.declination),
+                        magnetic_variation: parts.iter().find_map(|p| p.magnetic_variation),
                         point_type,
                         status,
                         hours,
@@ -544,7 +562,7 @@ fn parse_aixm_airways(
 /// The points of an airway, in order, from its segments in any order: each
 /// segment is used once, in sequences of points walked from the ends of the
 /// airway (a point where the airway forks starts or ends several sequences).
-fn chain(segments: Vec<(AirwayPointRecord, AirwayPointRecord)>) -> Vec<Vec<AirwayPointRecord>> {
+pub(crate) fn chain(segments: Vec<(AirwayPointRecord, AirwayPointRecord)>) -> Vec<Vec<AirwayPointRecord>> {
     let mut points: HashMap<String, AirwayPointRecord> = HashMap::new();
     let mut order: Vec<String> = Vec::new(); // first appearance, for stable output
     let mut edges: Vec<(String, String)> = Vec::new();
@@ -674,5 +692,104 @@ mod tests {
         });
         parts.sort();
         assert_eq!(parts, vec![vec!["A", "B", "C"], vec!["X", "Y"]]);
+    }
+
+    /// The documents of a data set, by feature.
+    struct Documents(HashMap<&'static str, String>);
+
+    impl AixmSource for Documents {
+        fn has(&self, feature: &str) -> bool {
+            self.0.contains_key(feature)
+        }
+
+        fn read(
+            &self,
+            feature: &str,
+            f: &mut dyn FnMut(&mut dyn std::io::BufRead) -> Result<(), ThrustError>,
+        ) -> Result<(), ThrustError> {
+            self.0.get(feature).map_or(Ok(()), |text| f(&mut text.as_bytes()))
+        }
+
+        fn label(&self) -> &str {
+            "test"
+        }
+    }
+
+    fn member(feature: &str, id: &str, content: &str) -> String {
+        format!(
+            r#"<m:hasMember><aixm:{feature}><gml:identifier>{id}</gml:identifier>{content}</aixm:{feature}></m:hasMember>"#
+        )
+    }
+
+    fn at(position: &str) -> String {
+        format!("<aixm:location><aixm:ElevatedPoint><gml:pos>{position}</gml:pos></aixm:ElevatedPoint></aixm:location>")
+    }
+
+    #[test]
+    fn navaids_with_their_equipment() {
+        let document = |members: &[String]| format!("<m:message>{}</m:message>", members.concat());
+        let navaid = |id: &str, kind: &str, code: &str, refs: [&str; 2], location: &str| {
+            let refs = refs.map(|r| format!(r#"<aixm:theNavaidEquipment xlink:href="{r}"/>"#));
+            let content = format!(
+                "<aixm:type>{kind}</aixm:type><aixm:designator>{code}</aixm:designator>{}{location}",
+                refs.concat()
+            );
+            member("Navaid", id, &content)
+        };
+        let source = Documents(HashMap::from([
+            (
+                "Navaid",
+                document(&[
+                    // as in Spain, the DME first
+                    navaid("n1", "VOR_DME", "TST", ["#uuid.d1", "#uuid.v1"], &at("40.0 -3.0")),
+                    // as in the United Kingdom: an ILS without position
+                    navaid("n2", "ILS_DME", "ITS", ["urn:uuid:d2", "urn:uuid:l2"], ""),
+                ]),
+            ),
+            (
+                "VOR",
+                document(&[member(
+                    "VOR",
+                    "v1",
+                    &format!(
+                        r#"<aixm:magneticVariation>-1.5</aixm:magneticVariation>{}<aixm:frequency uom="MHZ">115.2</aixm:frequency><aixm:declination>-2</aixm:declination>"#,
+                        at("40.1 -3.1")
+                    ),
+                )]),
+            ),
+            (
+                "DME",
+                document(&[
+                    member(
+                        "DME",
+                        "d1",
+                        r#"<aixm:magneticVariation xsi:nil="true"/><aixm:channel>99X</aixm:channel>"#,
+                    ),
+                    member(
+                        "DME",
+                        "d2",
+                        &format!("{}<aixm:channel>36X</aixm:channel>", at("51.0 0.1")),
+                    ),
+                ]),
+            ),
+            (
+                "Localizer",
+                document(&[member(
+                    "Localizer",
+                    "l2",
+                    &format!(r#"<aixm:frequency uom="MHZ">109.9</aixm:frequency>{}"#, at("51.5 0.2")),
+                )]),
+            ),
+        ]));
+        let (points, by_id) = parse_aixm_navaids(&source).unwrap();
+        let [vor, ils] = &points[..] else {
+            panic!("{points:?}");
+        };
+        assert_eq!((vor.latitude, vor.longitude), (40.0, -3.0)); // its own position
+        assert_eq!((vor.frequency, vor.channel.as_deref()), (Some(115.2), Some("99X")));
+        assert_eq!((vor.declination, vor.magnetic_variation), (Some(-2.), Some(-1.5)));
+        assert_eq!((ils.latitude, ils.longitude), (51.5, 0.2)); // the localizer
+        assert_eq!((ils.frequency, ils.declination), (Some(109.9), None));
+        assert_eq!(by_id["n2"].latitude, 51.5);
     }
 }

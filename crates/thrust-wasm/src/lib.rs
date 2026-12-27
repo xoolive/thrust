@@ -41,6 +41,7 @@ pub fn wasm_build_profile() -> String {
 #[cfg(all(test, feature = "typescript"))]
 mod typescript_tests {
     use super::airac::AiracIntervalRecord;
+    use super::eurocontrol::XPlaneFilesInput;
     use super::faa_arcgis::ArcgisFeatureCollectionInput;
     use super::field15::{ResolvedPoint, RouteSegment};
     use super::models::{
@@ -82,6 +83,7 @@ mod typescript_tests {
             OceanicTrack,
             serde_json::Value,
             ArcgisFeatureCollectionInput,
+            XPlaneFilesInput,
             AirportRecord,
             NavpointRecord,
             AirwayPointRecord,

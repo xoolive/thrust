@@ -37,6 +37,20 @@ class AiracDatabase:
         exports (the one in effect at `when`, the latest one by default)."""
     @staticmethod
     def from_nasr(path: str) -> AiracDatabase: ...
+    @staticmethod
+    def from_cifp(
+        path: str, when: None | str | date | datetime = None
+    ) -> AiracDatabase:
+        """The CIFP of the FAA: an archive, ``FAACIFP18``, or a folder of
+        archives (the one in effect at `when`): airports, navaids,
+        waypoints, SIDs and STARs (merge with the NASR for the airways)."""
+    @staticmethod
+    def from_xplane(path: str) -> AiracDatabase:
+        """The navigation data of X-Plane (a folder or a zip archive) as
+        the source of last resort of the routes: an empty database (to
+        merge last) whose ``enrich_route`` looks in X-Plane for the
+        features of a route found nowhere else, read only then."""
+    def fallback_stats(self) -> tuple[int, bool] | None: ...
     def merge(self, other: AiracDatabase) -> None:
         """Add the data of another database, to resolve routes crossing
         both: points of the same name a few kilometres apart are taken as

@@ -35,6 +35,10 @@ class ProcedureLeg:
     radius: float | None
     time: float | None
     remarks: str | None
+    navaid: str | None
+    theta: float | None
+    rho: float | None
+    vertical_angle: float | None
 
     def to_dict(self) -> dict[str, Any]: ...
 
@@ -81,4 +85,14 @@ class AiploaderProceduresSource(_ProceduresSource):
         root: str | Path,
         when: None | str | date | datetime = None,
         country: None | str = None,
+    ) -> None: ...
+
+class CifpProceduresSource(_ProceduresSource):
+    """The SIDs and STARs of the CIFP of the FAA (``CIFP_YYMMDD.zip``,
+    ``FAACIFP18``, or a folder of archives: the one in effect at
+    ``when``)."""
+
+    airac: str | None
+    def __init__(
+        self, path: str | Path, when: None | str | date | datetime = None
     ) -> None: ...

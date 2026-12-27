@@ -14,8 +14,11 @@ use thrust::data::records::edition_records;
 /// A navigation point (navaid or fix). For a navaid: its `type` (`VOR`,
 /// `VOR/DME`, `VORTAC`, `TACAN`, `DME`, `NDB`, `ILS/DME`…), `frequency`
 /// (MHz, kHz for an NDB; for a DME or a TACAN, the VHF frequency paired with
-/// its channel), `channel` (`82Y`), `status` and `hours` as published, and
-/// whether it is `in_service`. For a fix, its `type` (`WAYPOINT`,
+/// its channel), `channel` (`82Y`), `status` and `hours` as published,
+/// whether it is `in_service`, the `declination` of the station (the zero
+/// radial of a VOR) and the `magnetic_variation` of the place, as published
+/// (degrees, east positive), its `elevation` (feet) and `range` (nautical
+/// miles, as X-Plane publishes it). For a fix, its `type` (`WAYPOINT`,
 /// `REPORTING`, `FIX`…).
 #[pyclass(get_all)]
 #[derive(Debug, Clone)]
@@ -37,6 +40,10 @@ pub struct NavpointRecord {
     status: Option<String>,
     hours: Option<String>,
     in_service: Option<bool>,
+    declination: Option<f64>,
+    magnetic_variation: Option<f64>,
+    elevation: Option<f64>,
+    range: Option<f64>,
 }
 
 impl From<navaid::NavpointRecord> for NavpointRecord {
@@ -58,6 +65,10 @@ impl From<navaid::NavpointRecord> for NavpointRecord {
             status: point.status,
             hours: point.hours,
             in_service: point.in_service,
+            declination: point.declination,
+            magnetic_variation: point.magnetic_variation,
+            elevation: point.elevation,
+            range: point.range,
         }
     }
 }
@@ -81,6 +92,10 @@ impl From<NavpointRecord> for navaid::NavpointRecord {
             status: point.status,
             hours: point.hours,
             in_service: point.in_service,
+            declination: point.declination,
+            magnetic_variation: point.magnetic_variation,
+            elevation: point.elevation,
+            range: point.range,
         }
     }
 }
@@ -113,6 +128,10 @@ impl NavpointRecord {
             "status" => self.status,
             "hours" => self.hours,
             "in_service" => self.in_service,
+            "declination" => self.declination,
+            "magnetic_variation" => self.magnetic_variation,
+            "elevation" => self.elevation,
+            "range" => self.range,
         );
         Ok(d.into())
     }
@@ -133,11 +152,11 @@ impl NavpointRecord {
     }
 }
 
-fn records(points: Vec<navaid::NavpointRecord>) -> Vec<NavpointRecord> {
+pub(crate) fn records(points: Vec<navaid::NavpointRecord>) -> Vec<NavpointRecord> {
     points.into_iter().map(Into::into).collect()
 }
 
-fn filter_points(points: &[NavpointRecord], code: Option<&str>, kind: Option<&str>) -> Vec<NavpointRecord> {
+pub(crate) fn filter_points(points: &[NavpointRecord], code: Option<&str>, kind: Option<&str>) -> Vec<NavpointRecord> {
     let upper = code.map(str::to_uppercase);
     points
         .iter()
@@ -254,7 +273,7 @@ fn edition_points(editions: &[&Edition], source: &str) -> Vec<NavpointRecord> {
 }
 
 /// The fixes and navaids of the archives of aiploader in a folder
-/// (`<root>/<country>/<date>.tar.zst`), in effect at `when` (a datetime, a
+/// (`<root>/<region>/<country>/<date>.tar.zst`), in effect at `when` (a datetime, a
 /// date or a string; now if None): the navaids with their type,
 /// frequency, channel and hours.
 #[pyclass]
@@ -331,6 +350,10 @@ fn navpoint_of(value: &Bound<'_, PyAny>) -> PyResult<navaid::NavpointRecord> {
         status: text("status")?,
         hours: text("hours")?,
         in_service: get("in_service")?.map(|v| v.extract::<bool>()).transpose()?,
+        declination: number("declination")?,
+        magnetic_variation: number("magnetic_variation")?,
+        elevation: number("elevation")?,
+        range: number("range")?,
     })
 }
 

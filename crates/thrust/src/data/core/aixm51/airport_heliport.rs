@@ -104,9 +104,12 @@ fn parse_airport_heliport<R: std::io::BufRead>(reader: &mut Reader<R>) -> Result
             }
 
             QName("aixm:servedCity") => {
-                find_node(reader, vec![QName("aixm:City")], Some(name))?;
-                find_node(reader, vec![QName("aixm:name")], Some(QName("aixm:City")))?;
-                airport.city = Some(read_text(reader, QName("aixm:name"))?);
+                // nil or without a name in some national data sets (Spain)
+                if find_node(reader, vec![QName("aixm:City")], Some(name)).is_ok()
+                    && find_node(reader, vec![QName("aixm:name")], Some(QName("aixm:City"))).is_ok()
+                {
+                    airport.city = Some(read_text(reader, QName("aixm:name"))?);
+                }
             }
             QName("aixm:controlType") => {
                 airport.r#type = read_text(reader, name)?;
@@ -122,7 +125,10 @@ fn parse_airport_heliport<R: std::io::BufRead>(reader: &mut Reader<R>) -> Result
                             }
                         }
                         QName("aixm:elevation") => {
-                            airport.altitude = read_text(reader, name)?.parse()?;
+                            // nil when unknown (xsi:nil, national data sets)
+                            if let Ok(altitude) = read_text(reader, name)?.parse() {
+                                airport.altitude = altitude;
+                            }
                         }
                         _ => (),
                     }

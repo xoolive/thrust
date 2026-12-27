@@ -3,11 +3,12 @@
 //! test is skipped when its data is missing:
 //!
 //! - `sia_france/<date>/*.zip` (an export of the SIA): CGN, PGS;
-//! - `aiploader/japan/<date>.tar.zst`: AKE;
+//! - `aiploader/asia/japan/<date>.tar.zst`: AKE;
 //! - `eaipchina/CN_AIP-DS_*.zip`: a VOR/DME of China;
 //! - `faa_nasr/28DaySubscription_Effective_*.zip`: SEA, LAX;
-//! - `faa_arcgis/faa_navaid_components.json`: SEA (positions in DMS);
-//! - `eurocontrol_ddr/ENV_PostOPS_AIRAC_2111_*.zip`: the collapsed sectors.
+//! - `faa_arcgis/faa_navaid_components.json(.zst)`: SEA (positions in DMS);
+//! - `eurocontrol_ddr/ENV_PostOPS_AIRAC_2111_*.zip`: the collapsed sectors;
+//! - `xplane/xplane11_native_1901.zip` (X-Plane 11, AIRAC 1901): TOU, UN869.
 
 use dotenvy::dotenv;
 use std::env;
@@ -63,7 +64,7 @@ fn aiploader_japan_vor_dme() {
     let Some(root) = airac_data("aiploader") else {
         return;
     };
-    if !root.join("japan").exists() {
+    if !thrust::data::aiploader::editions(&root).contains_key("japan") {
         return;
     }
     let editions = thrust::data::aiploader::at_country(&root, None, Some("japan")).expect("aiploader");
@@ -123,7 +124,8 @@ fn faa_arcgis_vortac() {
     let Some(folder) = airac_data("faa_arcgis") else {
         return;
     };
-    if !folder.join("faa_navaid_components.json").exists() {
+    let name = "faa_navaid_components.json";
+    if !folder.join(name).exists() && !folder.join(format!("{name}.zst")).exists() {
         return;
     }
     let data = thrust::data::faa::arcgis::read_faa_arcgis_folder(&folder).expect("arcgis");
@@ -153,4 +155,71 @@ fn ddr_collapsed_sectors() {
         assert!(!layers.is_empty(), "no collapsed sector {code}");
         assert!(layers.iter().all(|s| s.coordinates.len() >= 3), "{code}");
     }
+}
+
+#[test]
+fn xplane_1901() {
+    let Some(zip) = airac_data("xplane/xplane11_native_1901.zip") else {
+        return;
+    };
+    let data = thrust::data::xplane::XPlaneNavdata::open(&zip).expect("xplane");
+    assert_eq!(data.airac.as_deref(), Some("1901"));
+    assert!(data.fixes.len() > 200_000, "{} fixes", data.fixes.len());
+    assert!(data.navaids.len() > 20_000, "{} navaids", data.navaids.len());
+    assert!(data.airways.len() > 10_000, "{} airways", data.airways.len());
+    let points = data.navpoints();
+    let tou = points
+        .iter()
+        .find(|p| p.code == "TOU" && p.region.as_deref() == Some("LF") && p.r#type == Some(PointType::Vor))
+        .expect("no VOR TOU in France");
+    assert!(close(tou.frequency, 117.7), "{tou:?}");
+    assert_eq!(tou.name.as_deref(), Some("TOULOUSE BLAGNAC VOR/DME"));
+    assert!(close(tou.elevation, 574.), "{tou:?}");
+    assert!(close(tou.range, 130.), "{tou:?}");
+    assert!(tou.declination.is_some(), "{tou:?}");
+    let dme = points
+        .iter()
+        .find(|p| p.code == "TOU" && p.region.as_deref() == Some("LF") && p.r#type == Some(PointType::Dme))
+        .expect("no DME TOU in France");
+    assert_eq!(dme.channel.as_deref(), Some("124X"), "{dme:?}");
+    let un869: Vec<&str> = data
+        .airways
+        .iter()
+        .filter(|a| a.name == "UN869")
+        .flat_map(|a| a.points.iter().map(|p| p.code.as_str()))
+        .collect();
+    assert!(un869.contains(&"NARAK") && un869.contains(&"AGN"), "{un869:?}");
+    // every point placed
+    assert!(data.airways.iter().all(|a| a.points.len() >= 2));
+}
+
+/// The SIA first, X-Plane (AIRAC 1901) completing it: CGN keeps the
+/// channel and the frequency of the SIA (X-Plane has 115.35), and takes the
+/// elevation and the range of X-Plane; the VOR of PGS, withdrawn since,
+/// is not brought back by X-Plane.
+#[test]
+fn sia_france_completed_by_xplane() {
+    let (Some(sia), Some(xplane)) = (airac_data("sia_france"), airac_data("xplane/xplane11_native_1901.zip")) else {
+        return;
+    };
+    let mut sources = thrust::data::sources::AiracSources::new();
+    sources.set_sia_france(sia);
+    sources.set_xplane(xplane);
+    let points = sources.navaids(None).expect("navaids");
+    let cgn = find(&points, "CGN", PointType::Dme);
+    assert_eq!(cgn.source, "sia_france", "{cgn:?}");
+    assert_eq!(cgn.channel.as_deref(), Some("82Y"), "{cgn:?}");
+    assert!(close(cgn.frequency, 113.55), "{cgn:?}");
+    assert!(close(cgn.elevation, 385.), "{cgn:?}");
+    assert!(close(cgn.range, 25.), "{cgn:?}");
+    // the name of the SIA, not the code of EUROCONTROL
+    assert!(cgn.name.as_deref().is_some_and(|n| n != "CGN"), "{cgn:?}");
+    let pgs: Vec<_> = points
+        .iter()
+        .filter(|p| p.code == "PGS" && p.kind == "navaid" && (p.latitude - 49.0).abs() < 0.1)
+        .collect();
+    assert!(
+        !pgs.is_empty() && pgs.iter().all(|p| p.r#type == Some(PointType::Dme)),
+        "{pgs:#?}"
+    );
 }

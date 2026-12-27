@@ -80,5 +80,6 @@ pub fn init(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     m.add_function(wrap_pyfunction!(airac_interval, &m)?)?;
     m.add_function(wrap_pyfunction!(crate::aixm::aixm_archives, &m)?)?;
     m.add_function(wrap_pyfunction!(crate::aixm::sia_france_exports, &m)?)?;
+    m.add_class::<crate::sources::AiracSources>()?;
     Ok(m)
 }

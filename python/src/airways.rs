@@ -90,11 +90,11 @@ impl From<records::AirwayRecord> for AirwayRecord {
     }
 }
 
-fn routes_of(routes: Vec<records::AirwayRecord>) -> Vec<AirwayRecord> {
+pub(crate) fn routes_of(routes: Vec<records::AirwayRecord>) -> Vec<AirwayRecord> {
     routes.into_iter().map(Into::into).collect()
 }
 
-fn resolve_route(routes: &[AirwayRecord], name: &str) -> Vec<AirwayRecord> {
+pub(crate) fn resolve_route(routes: &[AirwayRecord], name: &str) -> Vec<AirwayRecord> {
     let upper = normalize_name(name);
     routes
         .iter()
@@ -201,7 +201,7 @@ airway_methods!(DdrAirwaysSource, {
 });
 
 /// The ATS routes and procedures of the archives of aiploader in a folder
-/// (`<root>/<country>/<date>.tar.zst`), in effect at `when` (a datetime, a
+/// (`<root>/<region>/<country>/<date>.tar.zst`), in effect at `when` (a datetime, a
 /// date or a string; now if None): one record per route and country.
 #[pyclass]
 pub struct AiploaderAirwaysSource {

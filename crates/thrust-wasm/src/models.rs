@@ -53,6 +53,22 @@ pub struct NavpointRecord {
     /// Whether the navaid is in service (undefined: unknown)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub in_service: Option<bool>,
+    /// The declination of the station, as published, in degrees (east
+    /// positive): the direction of the zero radial of a VOR or a TACAN from
+    /// true north. It may differ from the magnetic variation of the place.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declination: Option<f64>,
+    /// The magnetic variation at the navaid, as published, in degrees (east
+    /// positive)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub magnetic_variation: Option<f64>,
+    /// The elevation of the station, in feet
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elevation: Option<f64>,
+    /// The range of the station, in nautical miles (as X-Plane publishes
+    /// it)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -175,6 +191,10 @@ impl From<core::NavpointRecord> for NavpointRecord {
             status: value.status,
             hours: value.hours,
             in_service: value.in_service,
+            declination: value.declination,
+            magnetic_variation: value.magnetic_variation,
+            elevation: value.elevation,
+            range: value.range,
         }
     }
 }
@@ -198,6 +218,10 @@ impl From<NavpointRecord> for core::NavpointRecord {
             status: value.status,
             hours: value.hours,
             in_service: value.in_service,
+            declination: value.declination,
+            magnetic_variation: value.magnetic_variation,
+            elevation: value.elevation,
+            range: value.range,
         }
     }
 }

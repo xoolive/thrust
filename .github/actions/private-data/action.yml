@@ -2,10 +2,12 @@ name: Private AIRAC data
 description: >
   Checks out the private repository xoolive/traffic_data (Git LFS) and copies
   the sources that cannot be downloaded publicly (SIA France export, aiploader
-  archives, eAIP China data set) into $AIRAC_DATA. Nothing is uploaded as an
-  artifact: the eAIP China files must not be redistributed. Without a token
-  (pull requests from forks), the step does nothing and the tests of these
-  sources are skipped.
+  archives, eAIP China data set, X-Plane navdata of Navigraph, the CIFP of
+  the FAA, which are not kept online) into
+  $AIRAC_DATA. Nothing is uploaded as an artifact: the eAIP China and
+  Navigraph files must not be redistributed. Without a token (pull requests
+  from forks), the step does nothing and the tests of these sources are
+  skipped.
 
 inputs:
   token:
@@ -14,7 +16,7 @@ inputs:
     default: ""
   sources:
     description: The sub-folders of traffic_data/airac to copy
-    default: "sia_france aiploader eaipchina"
+    default: "sia_france aiploader eaipchina xplane faa_cifp"
 
 runs:
   using: composite

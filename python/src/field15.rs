@@ -11,6 +11,12 @@ pub struct AiracDatabase {
     database: AirwayDatabase,
 }
 
+impl AiracDatabase {
+    pub fn from_database(database: AirwayDatabase) -> Self {
+        Self { database }
+    }
+}
+
 #[pyclass(get_all)]
 #[derive(Debug, Clone)]
 pub struct Point {
@@ -133,7 +139,7 @@ impl AiracDatabase {
         Ok(Self { database })
     }
 
-    /// The archives of aiploader in a folder (`<root>/<country>/<date>.tar.zst`),
+    /// The archives of aiploader in a folder (`<root>/<region>/<country>/<date>.tar.zst`),
     /// in effect at `when` (a datetime, a date or a string; now by default):
     /// for each country and table, the latest edition in effect having it.
     #[staticmethod]
@@ -164,6 +170,38 @@ impl AiracDatabase {
         Ok(Self { database })
     }
 
+    /// The CIFP of the FAA: an archive (`CIFP_YYMMDD.zip`), `FAACIFP18`, or
+    /// a folder of archives (the one in effect at `when`, the latest one by
+    /// default): airports, navaids, waypoints, SIDs and STARs of the United
+    /// States (merge with the NASR for the airways).
+    #[staticmethod]
+    #[pyo3(signature = (path, when=None))]
+    fn from_cifp(path: String, when: Option<&Bound<'_, PyAny>>) -> PyResult<Self> {
+        let when = crate::airac::when_arg(when)?;
+        let database = AirwayDatabase::from_cifp(std::path::Path::new(&path), when)
+            .map_err(|e| PyOSError::new_err(e.to_string()))?;
+        Ok(Self { database })
+    }
+
+    /// The navigation data of X-Plane (a folder or a zip archive), as the
+    /// source of last resort of the routes: an empty database (to merge
+    /// into the others, last), whose `enrich_route` looks in X-Plane for the
+    /// points, airways, SIDs and STARs of a route found nowhere else. The
+    /// data are read at the first of them, and only those are added.
+    #[staticmethod]
+    fn from_xplane(path: String) -> Self {
+        let mut database = AirwayDatabase::default();
+        database.set_fallback(std::sync::Arc::new(thrust::data::xplane::XPlaneFallback::new(path)));
+        Self { database }
+    }
+
+    /// The use of the source of last resort (X-Plane), if any: the number
+    /// of times it was asked for features of routes, and whether its data
+    /// were read.
+    fn fallback_stats(&self) -> Option<(usize, bool)> {
+        self.database.fallback().map(|f| f.stats())
+    }
+
     /// The number of airports, navaids, designated points and routes.
     fn counts(&self) -> (usize, usize, usize, usize) {
         self.database.counts()
@@ -182,26 +220,28 @@ impl AiracDatabase {
     /// the procedure published for the runway.
     #[pyo3(signature = (route, origin=None, destination=None, origin_runway=None, destination_runway=None))]
     fn enrich_route(
-        &self,
+        &mut self,
         route: String,
         origin: Option<String>,
         destination: Option<String>,
         origin_runway: Option<String>,
         destination_runway: Option<String>,
-    ) -> Vec<Segment> {
+    ) -> PyResult<Vec<Segment>> {
         let elements = Field15Parser::parse(&route);
-        let enriched = self.database.enrich_route_at(
-            elements,
-            Endpoint {
-                airport: origin.as_deref(),
-                runway: origin_runway.as_deref(),
-            },
-            Endpoint {
-                airport: destination.as_deref(),
-                runway: destination_runway.as_deref(),
-            },
-        );
-        enriched.into_iter().map(Segment::from).collect()
+        let origin = Endpoint {
+            airport: origin.as_deref(),
+            runway: origin_runway.as_deref(),
+        };
+        let destination = Endpoint {
+            airport: destination.as_deref(),
+            runway: destination_runway.as_deref(),
+        };
+        // the features found nowhere else, from the source of last resort
+        self.database
+            .complete_route(&elements, &origin, &destination)
+            .map_err(|e| PyOSError::new_err(e.to_string()))?;
+        let enriched = self.database.enrich_route_at(elements, origin, destination);
+        Ok(enriched.into_iter().map(Segment::from).collect())
     }
 
     /// The SIDs and STARs of the database (of all the data sets merged) for

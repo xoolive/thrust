@@ -12,6 +12,8 @@ pub mod intervals;
 pub mod navpoints;
 pub mod oceanic;
 pub mod procedures;
+pub mod sources;
+pub mod xplane;
 
 #[pymodule]
 #[pyo3(name = "core")]
@@ -57,6 +59,10 @@ fn thrust(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     let procedures_mod = procedures::init(py)?;
     m.add_submodule(&procedures_mod)?;
     modules.set_item("thrust.core.procedures", &procedures_mod)?;
+
+    let xplane_mod = xplane::init(py)?;
+    m.add_submodule(&xplane_mod)?;
+    modules.set_item("thrust.core.xplane", &xplane_mod)?;
 
     Ok(())
 }

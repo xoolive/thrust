@@ -1,4 +1,5 @@
 import { mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, statSync } from "node:fs";
+import { zstdDecompressSync } from "node:zlib";
 import { basename, dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -109,8 +110,11 @@ async function fetchBytes(url: string): Promise<Uint8Array> {
 export async function ensureArcgisCacheFile(filename: string): Promise<string> {
   const arcgisDir = airacData("faa_arcgis");
   const filePath = join(arcgisDir, filename);
-  if (existsSync(filePath) && statSync(filePath).size > 0) {
-    return filePath;
+  // the GeoJSON file, or the same compressed with Zstandard (see readJson)
+  for (const path of [`${filePath}.zst`, filePath]) {
+    if (existsSync(path) && statSync(path).size > 0) {
+      return path;
+    }
   }
   if (!downloadAllowed()) {
     throw new Error(`${filePath} is missing (set AIRAC_TEST_DOWNLOAD=1 to download it)`);
@@ -177,8 +181,11 @@ export async function ensureNasrZipPath(): Promise<string> {
   return namedPath;
 }
 
+/** A JSON file, compressed with Zstandard if its name ends with `.zst`. */
 export function readJson(path: string): any {
-  return JSON.parse(readFileSync(path, "utf-8"));
+  const bytes = readFileSync(path);
+  const text = path.endsWith(".zst") ? zstdDecompressSync(bytes) : bytes;
+  return JSON.parse(text.toString("utf-8"));
 }
 
 export function readBytes(path: string): Uint8Array {
@@ -330,4 +337,31 @@ export function findSiaFranceExport(): string | null {
   const key = (path: string): string => basename(path);
   found.sort((a, b) => key(a).localeCompare(key(b)));
   return found.length > 0 ? found[found.length - 1] : null;
+}
+
+/**
+ * The latest cycle of the AIXM data set of a country in
+ * AIRAC_DATA/open_aixm (`<country>/AIRAC_<cycle>/`), as file name to
+ * content, or null.
+ */
+export function loadOpenAixm(country: string): Record<string, Uint8Array> | null {
+  if (!process.env.AIRAC_DATA) {
+    return null;
+  }
+  const root = join(airacData("open_aixm"), country);
+  if (!existsSync(root)) {
+    return null;
+  }
+  const cycles = readdirSync(root)
+    .filter((n) => /^AIRAC_\d{4}$/.test(n))
+    .sort();
+  if (cycles.length === 0) {
+    return null;
+  }
+  const folder = join(root, cycles[cycles.length - 1]);
+  const files: Record<string, Uint8Array> = {};
+  for (const name of readdirSync(folder).filter((n) => n.endsWith(".BASELINE.zip"))) {
+    files[name] = readBytes(join(folder, name));
+  }
+  return files;
 }

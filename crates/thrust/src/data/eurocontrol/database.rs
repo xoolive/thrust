@@ -6,6 +6,7 @@ use std::hash::Hash;
 use std::{
     collections::{HashMap, HashSet},
     path,
+    sync::Arc,
 };
 
 use geodesy::prelude::*;
@@ -61,6 +62,37 @@ pub struct AirwayDatabase {
     pub(crate) routes: HashMap<String, Route>,
     /// The SIDs and STARs, in the order they were added
     procedures: Vec<DbProcedure>,
+    /// The source of last resort of the features of a route found nowhere
+    /// else (see [`Self::complete_route`])
+    fallback: Option<Arc<dyn RouteFallback>>,
+    /// The features of routes already asked for to the fallback
+    asked: HashSet<String>,
+}
+
+/// The features of a route which a database does not have: points,
+/// airways, and SIDs and STARs (designator, airport if known).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Unresolved {
+    pub points: Vec<String>,
+    pub airways: Vec<String>,
+    pub sids: Vec<(String, Option<String>)>,
+    pub stars: Vec<(String, Option<String>)>,
+}
+
+impl Unresolved {
+    pub fn is_empty(&self) -> bool {
+        self.points.is_empty() && self.airways.is_empty() && self.sids.is_empty() && self.stars.is_empty()
+    }
+}
+
+/// A source of last resort for the routes of field 15 (the navigation data
+/// of X-Plane): asked only for the features a database does not have, it
+/// gives a small database of them, merged into the database.
+pub trait RouteFallback: std::fmt::Debug + Send + Sync {
+    /// A database of the features asked for (those it has).
+    fn database(&self, unresolved: &Unresolved) -> Result<AirwayDatabase, ThrustError>;
+    /// The number of times it was asked, and whether its data were read.
+    fn stats(&self) -> (usize, bool);
 }
 
 /// A procedure of the database: its record (with the names and positions
@@ -140,7 +172,7 @@ impl AirwayDatabase {
             designated_points: parse_features(source)?,
             route_segments: parse_features(source)?,
             routes: parse_features(source)?,
-            procedures: vec![],
+            ..Default::default()
         }
         .with_aixm_procedures(source)
     }
@@ -242,7 +274,19 @@ impl AirwayDatabase {
     /// (designated point, navaid, airport) with the name of a point already
     /// here, less than [`SAME_POINT`](Self::SAME_POINT) metres away, is taken
     /// as that point, so that the airways of both data sets meet there.
-    pub fn merge(&mut self, other: AirwayDatabase) {
+    pub fn merge(&mut self, mut other: AirwayDatabase) {
+        if self.fallback.is_none() {
+            self.fallback = other.fallback.take();
+        }
+        // nothing else to add (the database of a fallback alone)
+        if other.airports.is_empty()
+            && other.navaids.is_empty()
+            && other.designated_points.is_empty()
+            && other.route_segments.is_empty()
+            && other.procedures.is_empty()
+        {
+            return;
+        }
         let mut known: HashMap<String, Vec<(PointReference, f64, f64)>> = HashMap::new();
         for (id, point) in &self.designated_points {
             known.entry(point.designator.trim().to_uppercase()).or_default().push((
@@ -322,6 +366,88 @@ impl AirwayDatabase {
             self.procedures.push(procedure);
         }
         self.fill_database_designators();
+    }
+
+    /// Set the source of last resort of the features of the routes (see
+    /// [`Self::complete_route`]).
+    pub fn set_fallback(&mut self, fallback: Arc<dyn RouteFallback>) {
+        self.fallback = Some(fallback);
+    }
+
+    /// The source of last resort, if any.
+    pub fn fallback(&self) -> Option<&Arc<dyn RouteFallback>> {
+        self.fallback.as_ref()
+    }
+
+    /// The features of a route the database does not have: the points and
+    /// airways of no name here, the SIDs (STARs) of no designator at the
+    /// departure (arrival) airport, or anywhere without airport.
+    pub fn unresolved(&self, elements: &[Field15Element], origin: &Endpoint, destination: &Endpoint) -> Unresolved {
+        let mut out = Unresolved::default();
+        let procedure = |kind: &str, name: &str, at: &Endpoint| {
+            let query = ProcedureQuery {
+                designator: name,
+                kind: Some(kind),
+                airport: at.airport,
+                ..Default::default()
+            };
+            let records: Vec<&ProcedureRecord> = self.procedures.iter().map(|p| &p.record).collect();
+            select_procedures(&records, &query, false).is_empty()
+        };
+        for element in elements {
+            match element {
+                Field15Element::Point(Point::Waypoint(name))
+                    if ResolvedPoint::lookup(name, self).is_empty() && !out.points.contains(name) =>
+                {
+                    out.points.push(name.clone());
+                }
+                Field15Element::Connector(Connector::Airway(name))
+                    if ResolvedRoute::lookup(name, self).is_empty() && !out.airways.contains(name) =>
+                {
+                    out.airways.push(name.clone());
+                }
+                Field15Element::Connector(Connector::Sid(name)) if procedure(SID, name, origin) => {
+                    out.sids.push((name.clone(), origin.airport.map(str::to_uppercase)));
+                }
+                Field15Element::Connector(Connector::Star(name)) if procedure(STAR, name, destination) => {
+                    out.stars
+                        .push((name.clone(), destination.airport.map(str::to_uppercase)));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Complete the database with the features of a route it does not have
+    /// (see [`Self::unresolved`]) from its source of last resort, if any:
+    /// only those not asked for yet; nothing is read when the database has
+    /// all of them. Returns whether the fallback was asked.
+    pub fn complete_route(
+        &mut self,
+        elements: &[Field15Element],
+        origin: &Endpoint,
+        destination: &Endpoint,
+    ) -> Result<bool, ThrustError> {
+        let Some(fallback) = self.fallback.clone() else {
+            return Ok(false);
+        };
+        let mut unresolved = self.unresolved(elements, origin, destination);
+        let asked = &mut self.asked;
+        unresolved.points.retain(|p| asked.insert(format!("point {p}")));
+        unresolved.airways.retain(|a| asked.insert(format!("airway {a}")));
+        unresolved
+            .sids
+            .retain(|(s, a)| asked.insert(format!("SID {s} {}", a.as_deref().unwrap_or(""))));
+        unresolved
+            .stars
+            .retain(|(s, a)| asked.insert(format!("STAR {s} {}", a.as_deref().unwrap_or(""))));
+        if unresolved.is_empty() {
+            return Ok(false);
+        }
+        let found = fallback.database(&unresolved)?;
+        self.merge(found);
+        Ok(true)
     }
 
     /// Two points of the same name closer than this (metres), in two data
@@ -622,6 +748,141 @@ impl AirwayDatabase {
     }
 }
 
+/// The points of a database built from records, by code: a point of a leg
+/// or of an airway is the point of its code at its position.
+#[derive(Default)]
+struct RecordPoints {
+    by_code: HashMap<String, Vec<(PointReference, f64, f64)>>,
+}
+
+impl RecordPoints {
+    /// Two positions of the same point, in records of the same data set.
+    const SAME: f64 = 0.01;
+
+    fn add(&mut self, code: &str, reference: PointReference, latitude: f64, longitude: f64) {
+        self.by_code
+            .entry(code.trim().to_uppercase())
+            .or_default()
+            .push((reference, latitude, longitude));
+    }
+
+    /// The point of a code at a position (the navaids first), or a new
+    /// designated point there.
+    fn find_or_add(
+        &mut self,
+        database: &mut AirwayDatabase,
+        prefix: &str,
+        code: &str,
+        latitude: f64,
+        longitude: f64,
+    ) -> PointReference {
+        let code = code.trim().to_uppercase();
+        let close = |p: &&(PointReference, f64, f64)| {
+            (p.1 - latitude).abs() < Self::SAME && (p.2 - longitude).abs() < Self::SAME
+        };
+        if let Some(candidates) = self.by_code.get(&code) {
+            let mut found: Vec<&(PointReference, f64, f64)> = candidates.iter().filter(close).collect();
+            found.sort_by_key(|p| !matches!(p.0, PointReference::Navaid(_)));
+            if let Some((reference, _, _)) = found.first() {
+                return reference.clone();
+            }
+        }
+        let id = format!("{prefix}/point/{code}/{latitude:.6}/{longitude:.6}");
+        database.add_designated_point(&id, &code, latitude, longitude);
+        let reference = PointReference::DesignatedPoint(id);
+        self.add(&code, reference.clone(), latitude, longitude);
+        reference
+    }
+}
+
+impl AirwayDatabase {
+    /// The database of the records of a data set (see
+    /// [`crate::data::records::Records`]): its airports, navigation points,
+    /// airways, SIDs and STARs (the approaches apart), each point of an
+    /// airway or of a leg being the point of its code at its position (a
+    /// new designated point if none: a runway threshold). The ids of the
+    /// features start with `prefix`.
+    pub fn from_records(records: crate::data::records::Records, prefix: &str) -> Self {
+        let mut database = AirwayDatabase::default();
+        let mut points = RecordPoints::default();
+        let mut airports: HashMap<String, String> = HashMap::new();
+        for (i, airport) in records.airports.iter().enumerate() {
+            let icao = airport
+                .icao
+                .clone()
+                .unwrap_or_else(|| airport.code.clone())
+                .trim()
+                .to_uppercase();
+            let id = format!("{prefix}/airport/{icao}/{i}");
+            database.add_airport(
+                &id,
+                &icao,
+                airport.iata.clone(),
+                airport.name.clone(),
+                airport.latitude,
+                airport.longitude,
+            );
+            points.add(
+                &icao,
+                PointReference::AirportHeliport(id.clone()),
+                airport.latitude,
+                airport.longitude,
+            );
+            airports.entry(icao).or_insert(id);
+        }
+        for (i, point) in records.navaids.iter().enumerate() {
+            let code = point.code.trim().to_uppercase();
+            let id = format!("{prefix}/{}/{code}/{i}", point.kind);
+            let reference = if point.kind == "navaid" {
+                let kind = point.point_type.clone().unwrap_or_default();
+                database.add_navaid(&id, &code, &kind, point.latitude, point.longitude, point.name.clone());
+                PointReference::Navaid(id)
+            } else {
+                database.add_designated_point(&id, &code, point.latitude, point.longitude);
+                PointReference::DesignatedPoint(id)
+            };
+            points.add(&code, reference, point.latitude, point.longitude);
+        }
+        for (i, airway) in records.airways.iter().enumerate() {
+            let references: Vec<PointReference> = airway
+                .points
+                .iter()
+                .map(|p| points.find_or_add(&mut database, prefix, &p.code, p.latitude, p.longitude))
+                .collect();
+            database.add_route(
+                &format!("{prefix}/route/{}/{i}", airway.name),
+                &airway.name,
+                &references,
+            );
+        }
+        let kinds = [SID, STAR];
+        for (i, record) in records
+            .procedures
+            .into_iter()
+            .filter(|p| kinds.iter().any(|k| p.kind.eq_ignore_ascii_case(k)))
+            .enumerate()
+        {
+            let fixes: Vec<Option<PointReference>> = record
+                .legs
+                .iter()
+                .map(|leg| match (&leg.fix, leg.latitude, leg.longitude) {
+                    (Some(fix), Some(latitude), Some(longitude)) => {
+                        Some(points.find_or_add(&mut database, prefix, fix, latitude, longitude))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let airport = record
+                .airport
+                .as_ref()
+                .and_then(|a| airports.get(&a.trim().to_uppercase()))
+                .cloned();
+            database.add_procedure(&format!("{prefix}/procedure/{i}"), record, airport, fixes);
+        }
+        database
+    }
+}
+
 /// The segments of a route, in order along the route, from segments in any
 /// order (those of an AIXM file, kept in a hash map) and in any direction:
 /// each part of the route is walked from one of its ends (a point with a
@@ -899,6 +1160,17 @@ impl ResolvedPoint {
         }
     }
     /// Resolve a point by its name from the database.
+    /// The name of the point: an ICAO code, the identifier of a navaid,
+    /// the designator of a point; none for coordinates.
+    pub fn name(&self) -> Option<String> {
+        match self {
+            ResolvedPoint::AirportHeliport(a) => Some(a.icao.clone()),
+            ResolvedPoint::Navaid(n) => n.name.clone(),
+            ResolvedPoint::DesignatedPoint(d) => Some(d.designator.clone()),
+            _ => None,
+        }
+    }
+
     pub fn lookup(name: &str, db: &AirwayDatabase) -> Vec<Self> {
         let candidates = db
             .navaids
@@ -1333,6 +1605,44 @@ impl AirwayDatabase {
                 if let Some(EnrichedCandidates::Point((points, _, _))) = after_i.first() {
                     routes.retain(|r| points.iter().any(|p| r.contains(p)));
                     tracing::debug!("Filtering airway candidates with point {:?}: {:?}", points, routes);
+                }
+            }
+        }
+
+        // 1b. A procedure at an end of the route (a SID first, a STAR last)
+        // has a point on one side only, the end of its transition (`GARDY4
+        // LAS`) or the start (`MERIT ROBUC3`): its candidates, the procedure
+        // alone and joined with each transition, are those through this
+        // point (if any), trimmed to it.
+        let last = resolved.len().saturating_sub(1);
+        for i in [0, last] {
+            if resolved.len() < 2 {
+                break;
+            }
+            let neighbour = if i == 0 { 1 } else { last - 1 };
+            let EnrichedCandidates::Point((points, _, _)) = &resolved[neighbour] else {
+                continue;
+            };
+            let points = points.clone();
+            if let EnrichedCandidates::Airway((routes, name, _, _)) = &mut resolved[i] {
+                let trimmed: Vec<ResolvedRoute> = routes
+                    .iter()
+                    .filter_map(|route| {
+                        let first = &route.segments.first()?.start;
+                        let end = &route.segments.last()?.end;
+                        points.iter().find_map(|p| {
+                            if i == 0 {
+                                route.between(first, p)
+                            } else {
+                                route.between(p, end)
+                            }
+                        })
+                    })
+                    .filter(|route| !route.segments.is_empty())
+                    .collect();
+                if !trimmed.is_empty() {
+                    tracing::debug!("Procedure '{}' through {:?}: {:?}", name, points, trimmed);
+                    *routes = trimmed;
                 }
             }
         }

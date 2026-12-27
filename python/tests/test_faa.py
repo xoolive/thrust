@@ -63,7 +63,11 @@ def _ensure_arcgis_files() -> Path:
     root = _airac_data("faa_arcgis")
     for filename, dataset_id in ARCGIS_FILES.items():
         path = root / filename
-        if path.exists() and path.stat().st_size > 0:
+        # the GeoJSON file, or the same compressed with Zstandard
+        if any(
+            p.exists() and p.stat().st_size > 0
+            for p in (path, path.with_name(f"{filename}.zst"))
+        ):
             continue
         if not _download_allowed():
             pytest.skip(f"{path} is missing (AIRAC_TEST_DOWNLOAD=1)")

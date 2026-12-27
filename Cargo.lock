@@ -1291,11 +1291,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
 dependencies = [
  "cfg-if",
- "js-sys",
  "libc",
  "r-efi",
  "wasip2",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -4180,7 +4178,7 @@ dependencies = [
 
 [[package]]
 name = "thrust-ffi"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "serde_json",
@@ -4191,7 +4189,7 @@ dependencies = [
 
 [[package]]
 name = "thrust-py"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "numpy",
@@ -4202,11 +4200,10 @@ dependencies = [
 
 [[package]]
 name = "thrust-wasm"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "chrono",
  "console_error_panic_hook",
- "getrandom 0.3.4",
  "quick-xml 0.42.0",
  "serde",
  "serde-wasm-bindgen",
@@ -4474,7 +4471,7 @@ dependencies = [
 
 [[package]]
 name = "traffic-thrust"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "axum",
  "chrono",

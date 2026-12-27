@@ -133,11 +133,17 @@ pub fn parse_positions(text: &str) -> Vec<(f64, f64)> {
     numbers.as_chunks::<2>().0.iter().map(|c| (c[0], c[1])).collect()
 }
 
-/// The uuid of a referenced feature (xlink:href="urn:uuid:...").
+/// The uuid of a referenced feature (xlink:href="urn:uuid:...", or the
+/// `gml:id` of a feature of the same document, "#uuid...." in the data set
+/// of Spain).
 pub(crate) fn href(node: &Node) -> Option<String> {
-    node.attributes
-        .get("xlink:href")
-        .map(|s| s.strip_prefix("urn:uuid:").unwrap_or(s).to_string())
+    node.attributes.get("xlink:href").map(|s| {
+        ["urn:uuid:", "#uuid.", "#"]
+            .iter()
+            .find_map(|prefix| s.strip_prefix(prefix))
+            .unwrap_or(s)
+            .to_string()
+    })
 }
 
 /// A length in metres, from its value and unit of measurement.

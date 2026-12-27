@@ -30,7 +30,7 @@ resolution used by the Python and WASM layers of this repository.
 - EUROCONTROL:
   - DDR parsing (directory or zip archive input)
 - aiploader (`data::aiploader`): the archives of national AIPs not published
-  in AIXM, one per country and edition (`<root>/<country>/<YYYY-MM-DD>.tar.zst`):
+  in AIXM, one per country and edition (`<root>/<region>/<country>/<YYYY-MM-DD>.tar.zst`):
   points, airports, routes and procedures (`AirwayDatabase::from_aiploader`),
   and airspaces (`airspaces_at`, `Airspace::to_aixm` for the airspaces of the
   AIXM sources; limits in flight levels with `Volume::lower_flight_level`,

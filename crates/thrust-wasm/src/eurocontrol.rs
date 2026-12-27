@@ -14,6 +14,23 @@ use crate::models::{
     NavpointRecord,
 };
 
+/// The content of the files of the navigation data of X-Plane, each when
+/// given.
+#[derive(Debug, Default, serde::Deserialize)]
+#[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
+#[cfg_attr(feature = "typescript", ts(optional_fields))]
+pub(crate) struct XPlaneFilesInput {
+    /// `earth_fix.dat`
+    pub fix: Option<String>,
+    /// `earth_nav.dat`
+    pub nav: Option<String>,
+    /// `earth_awy.dat`
+    pub awy: Option<String>,
+    /// The files of procedures, by airport (`LFBO`: the content of
+    /// `CIFP/LFBO.dat`)
+    pub cifp: Option<std::collections::HashMap<String, String>>,
+}
+
 fn js_error(e: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&e.to_string())
 }
@@ -64,6 +81,48 @@ mod tests {
         assert_eq!(fixes, ["LFBO", "TOU", "TOU", "FISTO"]);
         let points = resolver.procedures.points("SID", "FISTO5A").unwrap();
         assert_eq!(points.len(), 4);
+    }
+
+    #[test]
+    fn xplane_files() {
+        let data = thrust::data::xplane::XPlaneNavdata::from_texts(
+            Some(" 44.29527778  001.74888889 NARAK\n99\n"),
+            Some("3  43.68083333  001.30980556 000574 11770 130    0.0 TOU  TOULOUSE BLAGNAC VOR-DME\n"),
+            Some("UN869 001 TOU 43.680833 1.309806\nUN869 002 NARAK 44.295278 1.748889\n"),
+        );
+        let resolver = EurocontrolResolver::from_records(data.records()).unwrap();
+        let kinds: Vec<_> = resolver
+            .navaids
+            .iter()
+            .map(|n| (n.code.as_str(), n.kind.as_str()))
+            .collect();
+        assert_eq!(kinds, [("NARAK", "fix"), ("TOU", "navaid")]);
+        assert_eq!(resolver.navaids[1].frequency, Some(117.7));
+        assert_eq!(resolver.airways.len(), 1);
+    }
+
+    #[test]
+    fn cifp_and_xplane_procedures() {
+        let text = "\
+SUSAEAENRT   CHATY K20    R   L N34143269W118350015                       E0115     NAR           CHATY                    311752605
+SUSAP KLAXK2ALAX     0     129YHN33563299W118242898E012000128         1800018000C    MNAR    LOS ANGELES INTL              360341906
+SUSAP KLAXK2DCHATY52      010CHATYK2EA0EE      IF                                 + 05400     18000                        362771705
+";
+        let resolver = EurocontrolResolver::from_cifp(text).unwrap();
+        let sids = resolver.procedures.resolve("SID", "CHATY5", Some("KLAX"), None, None);
+        assert_eq!(sids.len(), 1);
+        assert_eq!(sids[0].legs[0].altitude.as_ref().unwrap().to_string(), "≥ 5400 ft");
+        assert_eq!(resolver.airports.len(), 1);
+
+        let mut data = thrust::data::xplane::XPlaneNavdata::from_texts(
+            Some(" 44.295277778    1.748888889  NARAK ENRT LF 2118994\n99\n"),
+            None,
+            None,
+        );
+        let sid = "SID:010,2,NARA1A,ALL,NARAK,LF,E,A,E   , ,   ,IF, , , , , ,      ,    ,    ,    ,    , ,     ,     ,     , ,   ,    ,   , , , , , , , , ;";
+        data.add_cifp("LFBO", sid);
+        let records = data.procedures("LFBO").unwrap();
+        assert_eq!(records[0].legs[0].latitude, Some(44.295277778));
     }
 
     #[test]
@@ -150,6 +209,28 @@ pub struct EurocontrolResolver {
     airspace_index: HashMap<String, Vec<usize>>,
 }
 
+/// The files of an AIXM data set of a country, read as those of
+/// EUROCONTROL, the records labelled `open_aixm`.
+struct OpenAixmBytes(EurocontrolAixmBytes);
+
+impl AixmSource for OpenAixmBytes {
+    fn has(&self, feature: &str) -> bool {
+        self.0.has(feature)
+    }
+
+    fn read(
+        &self,
+        feature: &str,
+        f: &mut dyn FnMut(&mut dyn std::io::BufRead) -> Result<(), thrust::error::ThrustError>,
+    ) -> Result<(), thrust::error::ThrustError> {
+        self.0.read(feature, f)
+    }
+
+    fn label(&self) -> &str {
+        thrust::data::sources::OPEN_AIXM
+    }
+}
+
 #[wasm_bindgen]
 impl EurocontrolResolver {
     /// Place the named points of oceanic tracks (from `parseFaaNat`,
@@ -205,6 +286,56 @@ impl EurocontrolResolver {
             .and_then(|e| e.edition())
             .map_err(js_error)?;
         Self::from_records(edition_records(&[&edition], thrust::data::sia_france::LABEL))
+    }
+
+    /// A resolver from the AIXM data set a country publishes, as those of
+    /// EUROCONTROL (`open_aixm/uk/AIRAC_2613/`: `AirportHeliport.BASELINE.zip`…,
+    /// by file name): its airports, navaids, designated points, routes and
+    /// airspaces, of source `open_aixm`.
+    #[wasm_bindgen(js_name = fromOpenAixm)]
+    pub fn from_open_aixm(
+        #[wasm_bindgen(unchecked_param_type = "Record<string, Uint8Array>")] aixm_folder: JsValue,
+    ) -> Result<EurocontrolResolver, JsValue> {
+        let files: HashMap<String, Vec<u8>> = serde_wasm_bindgen::from_value(aixm_folder).map_err(js_error)?;
+        Self::from_aixm(&OpenAixmBytes(EurocontrolAixmBytes { files }))
+    }
+
+    /// A resolver from the navigation data of X-Plane (the content of
+    /// `earth_fix.dat`, `earth_nav.dat`, `earth_awy.dat`, each when given):
+    /// its fixes, navaids (NDB, VOR, ILS, LOC, GS, markers, DME, with their
+    /// frequencies) and airways, of source `xplane`; and the SIDs and STARs
+    /// of the files of procedures given (`cifp`: `CIFP/<ICAO>.dat` by
+    /// airport), placed on these fixes and navaids, with their approaches.
+    #[wasm_bindgen(js_name = fromXPlane)]
+    pub fn from_xplane(
+        #[wasm_bindgen(unchecked_param_type = "XPlaneFilesInput")] files: JsValue,
+    ) -> Result<EurocontrolResolver, JsValue> {
+        let files: XPlaneFilesInput = serde_wasm_bindgen::from_value(files).map_err(js_error)?;
+        let mut data = thrust::data::xplane::XPlaneNavdata::from_texts(
+            files.fix.as_deref(),
+            files.nav.as_deref(),
+            files.awy.as_deref(),
+        );
+        let cifp = files.cifp.unwrap_or_default();
+        for (airport, text) in &cifp {
+            data.add_cifp(airport, text);
+        }
+        let mut records = data.records();
+        for airport in data.cifp_airports() {
+            records
+                .procedures
+                .extend(data.procedures(&airport).map_err(js_error)?.iter().cloned());
+        }
+        Self::from_records(records)
+    }
+
+    /// A resolver from the CIFP of the FAA (the content of `FAACIFP18`):
+    /// its airports, navaids and waypoints, and its SIDs, STARs and
+    /// approaches with all the attributes of their legs, of source
+    /// `faa_cifp`.
+    #[wasm_bindgen(js_name = fromCifp)]
+    pub fn from_cifp(text: &str) -> Result<EurocontrolResolver, JsValue> {
+        Self::from_records(thrust::data::faa::cifp::Cifp::from_text(text).records())
     }
 
     /// A resolver from the files of a DDR data set (by key:
@@ -427,6 +558,27 @@ impl EurocontrolResolver {
     ) -> Result<JsValue, JsValue> {
         let items = self.procedures.resolve(
             thrust::data::procedures::STAR,
+            &name,
+            airport.as_deref(),
+            runway.as_deref(),
+            transition.as_deref(),
+        );
+        serde_wasm_bindgen::to_value(&items).map_err(js_error)
+    }
+
+    /// The approaches of an identifier (ARINC 424: `I25L`, from the CIFP or
+    /// X-Plane), with their missed approach (legs flagged `missed`; see
+    /// `resolve_sid`).
+    #[wasm_bindgen(unchecked_return_type = "ProcedureRecord[]")]
+    pub fn resolve_approach(
+        &self,
+        name: String,
+        airport: Option<String>,
+        runway: Option<String>,
+        transition: Option<String>,
+    ) -> Result<JsValue, JsValue> {
+        let items = self.procedures.resolve(
+            thrust::data::procedures::APPROACH,
             &name,
             airport.as_deref(),
             runway.as_deref(),

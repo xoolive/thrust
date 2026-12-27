@@ -29,12 +29,20 @@ pub const LABEL: &str = "eurocontrol_aixm";
 #[derive(Debug, Clone)]
 pub struct EurocontrolAixm {
     path: PathBuf,
+    label: &'static str,
 }
 
 impl EurocontrolAixm {
     pub fn new<P: AsRef<Path>>(path: P) -> Self {
+        Self::with_label(path, LABEL)
+    }
+
+    /// The same layout from another provider (`open_aixm`: the AIXM data
+    /// sets some countries publish), its records labelled so.
+    pub fn with_label<P: AsRef<Path>>(path: P, label: &'static str) -> Self {
         EurocontrolAixm {
             path: path.as_ref().to_path_buf(),
+            label,
         }
     }
 
@@ -63,7 +71,7 @@ impl AixmSource for EurocontrolAixm {
     }
 
     fn label(&self) -> &str {
-        LABEL
+        self.label
     }
 }
 

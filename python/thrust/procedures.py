@@ -11,6 +11,7 @@ means.
 from .core.procedures import (
     AiploaderProceduresSource,
     AixmProceduresSource,
+    CifpProceduresSource,
     Constraint,
     DdrProceduresSource,
     NasrProceduresSource,
@@ -21,6 +22,7 @@ from .core.procedures import (
 __all__ = [
     "AiploaderProceduresSource",
     "AixmProceduresSource",
+    "CifpProceduresSource",
     "Constraint",
     "DdrProceduresSource",
     "NasrProceduresSource",

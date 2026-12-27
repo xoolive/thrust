@@ -113,7 +113,7 @@ def test_nasr_vortac() -> None:
 
 def test_faa_arcgis_position() -> None:
     folder = _airac_data("faa_arcgis")
-    if not (folder / "faa_navaid_components.json").exists():
+    if not any(folder.glob("faa_navaid_components.json*")):
         pytest.skip("no navaid components")
     source = FaaArcgisNavpointsSource(folder)
     (sea,) = [

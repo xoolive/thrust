@@ -1,4 +1,5 @@
 from .core.airac import (
+    AiracSources,
     airac_code_from_date,
     airac_interval,
     aixm_archives,
@@ -7,6 +8,7 @@ from .core.airac import (
 )
 
 __all__ = [
+    "AiracSources",
     "airac_code_from_date",
     "airac_interval",
     "aixm_archives",

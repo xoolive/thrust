@@ -949,6 +949,7 @@ impl Aixm45 {
             frequency: radio.frequency.clone(),
             channel: radio.channel.clone(),
             hours: radio.hours.clone(),
+            declination: None,
             usage: None,
             description: None,
         }));

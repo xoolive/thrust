@@ -75,7 +75,7 @@ impl PointType {
             "NDB" | "MARINENDB" | "UHFNDB" | "LOCATOR" | "LO" => Ndb,
             "NDBDME" => NdbDme,
             "ILS" => Ils,
-            "ILSDME" => IlsDme,
+            "ILSDME" | "DMEILS" => IlsDme,
             "LOC" | "LOCALIZER" | "LOCALISER" => Localizer,
             "LOCDME" | "LOCALIZERDME" => LocalizerDme,
             "MKR" | "MARKER" | "FANMARKER" | "OM" | "MM" | "IM" => Marker,
@@ -374,6 +374,22 @@ pub struct NavpointRecord {
     /// Whether the navaid is in service (None: unknown)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_service: Option<bool>,
+    /// The declination of the station, as published, in degrees (east
+    /// positive): the direction of the zero radial of a VOR or a TACAN from
+    /// true north. It may differ from the magnetic variation of the place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declination: Option<f64>,
+    /// The magnetic variation at the navaid, as published, in degrees (east
+    /// positive)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub magnetic_variation: Option<f64>,
+    /// The elevation of the station, in feet
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elevation: Option<f64>,
+    /// The range of the station, in nautical miles: its service volume as
+    /// X-Plane publishes it (130 en route, 40, 25)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<f64>,
 }
 
 impl NavpointRecord {
@@ -465,14 +481,47 @@ pub fn completed(candidate: &NavpointRecord, others: &[NavpointRecord], within_k
                     })+
                 };
             }
-            fill!(r#type, channel, status, hours, in_service, name, description, region);
+            fill!(
+                r#type,
+                channel,
+                status,
+                hours,
+                in_service,
+                description,
+                region,
+                magnetic_variation
+            );
             if out.frequency.is_none()
                 && other.frequency.is_some()
                 && same_band(out.r#type.as_ref(), other.r#type.as_ref())
             {
                 out.frequency = other.frequency;
             }
-        } else if out.frequency.is_none()
+        }
+        // a name rather than none, or than the code itself (EUROCONTROL),
+        // from any source (the official ones come first)
+        let named =
+            |name: &Option<String>, code: &str| name.as_deref().is_some_and(|n| !n.trim().eq_ignore_ascii_case(code));
+        if !named(&out.name, &out.code) && named(&other.name, &other.code) {
+            out.name = other.name.clone();
+        }
+        // the declination, the elevation and the range of the station, from
+        // any source: descriptive, not operational (the declination of a VOR
+        // is not one of the DME next to it)
+        let azimuth = |t: &Option<PointType>| !matches!(t, Some(PointType::Dme | PointType::IlsDme));
+        if out.declination.is_none() && azimuth(&out.r#type) && azimuth(&other.r#type) {
+            out.declination = other.declination;
+        }
+        if !matches!(out.kind.as_str(), "fix") {
+            if out.elevation.is_none() {
+                out.elevation = other.elevation;
+            }
+            if out.range.is_none() {
+                out.range = other.range;
+            }
+        }
+        if !is_official(&other.source)
+            && out.frequency.is_none()
             && out.channel.is_none()
             && other.frequency.is_some()
             && same_band(out.r#type.as_ref(), other.r#type.as_ref())

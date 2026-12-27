@@ -12,13 +12,29 @@ WASM bindings for browser/Node use-cases.
 
 ## Highlights
 
+- File formats: AIXM 4.5 and 5.1, ARINC 424 (`data/core/arinc424.rs`), the
+  native files of X-Plane 11 (fixes, navaids, airways, CIFP).
 - FAA support:
-  - ArcGIS OpenData datasets (airports, navaids, fixes, ATS routes)
+  - ArcGIS OpenData datasets (airports, navaids, fixes, ATS routes,
+    airspaces), as GeoJSON or compressed with Zstandard (`.json.zst`)
   - NASR field15 extraction from cycle zip files
+  - CIFP (ARINC 424): SIDs, STARs and approaches with their transitions
   - NAT bulletin parsing
 - EUROCONTROL support:
   - AIXM baseline datasets
   - DDR datasets from either folder paths or direct zip archives
+- Other AIRAC sources: the AIXM export of the SIA (France), the eAIP data
+  set of China, the archives of
+  [aiploader](https://github.com/open-aviation/aiploader)
+  (`<region>/<country>/<date>.tar.zst`), the navigation data of X-Plane
+  (used last, to complete the official sources).
+- `open_aixm`: the AIXM data sets some countries publish (Germany, Spain,
+  the United Kingdom, Georgia…), `<country>/AIRAC_<cycle>/` as those of
+  EUROCONTROL, in Rust, Python (`AiracSources(open_aixm=…)`) and WASM
+  (`EurocontrolResolver.fromOpenAixm`).
+- `AiracSources`: the sources of an `AIRAC_DATA` folder in effect at a date,
+  merged: navaids, airports, procedures, and the routes of field 15 (SIDs
+  and STARs joined with the transition named in the route).
 - Multi-language distribution:
   - PyPI wheels via `.github/workflows/wheels.yml`
   - npm package (`thrust-wasm`) via `.github/workflows/npm.yml`
@@ -58,10 +74,10 @@ uv run pytest tests
 ```
 
 Test data (Rust, Python and TypeScript tests): `AIRAC_DATA`, the folder of the AIRAC data sets, one sub-folder per
-source: `faa_arcgis/` (`faa_airports.json`…), `faa_nasr/`
+source: `faa_arcgis/` (`faa_airports.json` or `.json.zst`…), `faa_cifp/` (`CIFP_*.zip`), `faa_nasr/`
 (`28DaySubscription_Effective_*.zip`, the latest one is used),
 `eurocontrol_aixm/AIRAC_2413/`, `eurocontrol_ddr/` (the DDR zip of
-AIRAC 2111), `eaipchina/`, `aiploader/`, `sia_france/`. It is read from the
+AIRAC 2111), `eaipchina/`, `aiploader/`, `sia_france/`, `xplane/`. It is read from the
 environment or from the `.env` file of the workspace (Rust, TypeScript). A
 test is skipped when its data is missing (the TypeScript tests fail); with
 `AIRAC_TEST_DOWNLOAD=1`, the FAA data missing are downloaded there first

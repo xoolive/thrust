@@ -55,7 +55,7 @@ fn arcgis_folder() -> Option<PathBuf> {
             "faa_ats_routes.json",
         ]
         .iter()
-        .all(|name| folder.join(name).metadata().is_ok_and(|m| m.len() > 0))
+        .all(|name| json_or_zst(&folder.join(name)).metadata().is_ok_and(|m| m.len() > 0))
     };
     if !present(&folder) && download_allowed() {
         #[cfg(feature = "net")]
@@ -75,9 +75,28 @@ fn nasr_zip() -> Option<PathBuf> {
     latest
 }
 
+/// The file, or the same compressed with Zstandard (`.json.zst`).
+fn json_or_zst(path: &Path) -> PathBuf {
+    let compressed = PathBuf::from(format!("{}.zst", path.display()));
+    if compressed.exists() {
+        compressed
+    } else {
+        path.to_path_buf()
+    }
+}
+
 fn read_features(path: &Path) -> Vec<Value> {
-    let payload: Value =
-        serde_json::from_str(&fs::read_to_string(path).expect("unable to read json")).expect("invalid json");
+    let path = json_or_zst(path);
+    let bytes = fs::read(&path).expect("unable to read json");
+    let text = if path.extension().is_some_and(|e| e == "zst") {
+        let mut decoder = ruzstd::decoding::StreamingDecoder::new(&bytes[..]).expect("invalid zst");
+        let mut text = Vec::new();
+        std::io::Read::read_to_end(&mut decoder, &mut text).expect("invalid zst");
+        text
+    } else {
+        bytes
+    };
+    let payload: Value = serde_json::from_slice(&text).expect("invalid json");
     payload
         .get("features")
         .and_then(Value::as_array)

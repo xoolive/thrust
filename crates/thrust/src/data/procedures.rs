@@ -29,6 +29,9 @@ use serde::{Deserialize, Serialize};
 pub const SID: &str = "SID";
 /// The kind of a procedure: an arrival.
 pub const STAR: &str = "STAR";
+/// The kind of a procedure: an instrument approach (with its missed
+/// approach, its legs flagged `missed`).
+pub const APPROACH: &str = "APPROACH";
 
 /// A constraint on the altitude or on the speed at a point (or along a leg):
 /// `condition` is `at`, `at_or_above` (`lower` only), `at_or_below`
@@ -306,7 +309,7 @@ pub struct ProcedureLeg {
     /// The ARINC 424 path terminator (`IF`, `TF`, `CA`, `DF`, `VA`…)
     pub path_terminator: Option<String>,
     pub fix: Option<String>,
-    /// `fix`, `navaid` or `airport`
+    /// `fix`, `navaid`, `airport` or `runway`
     pub fix_kind: Option<String>,
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
@@ -330,6 +333,17 @@ pub struct ProcedureLeg {
     pub time: Option<f64>,
     /// As published (`or by ATC`)
     pub remarks: Option<String>,
+    /// The recommended navaid (ARINC 424), and the bearing (`theta`,
+    /// degrees) and the distance (`rho`, NM) of the fix from it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub navaid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theta: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rho: Option<f64>,
+    /// The vertical angle (degrees, negative when descending)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vertical_angle: Option<f64>,
 }
 
 impl ProcedureLeg {
@@ -354,7 +368,7 @@ impl ProcedureLeg {
 #[cfg_attr(feature = "typescript", derive(ts_rs::TS))]
 #[cfg_attr(feature = "typescript", ts(optional_fields))]
 pub struct ProcedureRecord {
-    /// `SID` or `STAR`
+    /// `SID`, `STAR` or `APPROACH`
     pub kind: String,
     /// The designator as published (`IDKEX5Y`, `OSHIMA1A`)
     pub designator: String,

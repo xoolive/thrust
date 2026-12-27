@@ -141,6 +141,29 @@ export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in
 
 export type ArcgisFeatureCollectionInput = { features?: Array<JsonValue> | null, };
 
+/**
+ * The content of the files of the navigation data of X-Plane, each when
+ * given.
+ */
+export type XPlaneFilesInput = {
+/**
+ * `earth_fix.dat`
+ */
+fix?: string,
+/**
+ * `earth_nav.dat`
+ */
+nav?: string,
+/**
+ * `earth_awy.dat`
+ */
+awy?: string,
+/**
+ * The files of procedures, by airport (`LFBO`: the content of
+ * `CIFP/LFBO.dat`)
+ */
+cifp?: { [key in string]: string }, };
+
 export type AirportRecord = { code: string, iata?: string, icao?: string, name?: string, latitude: number, longitude: number, region?: string, source: string, };
 
 export type NavpointRecord = { code: string, identifier: string,
@@ -179,7 +202,27 @@ hours?: string,
 /**
  * Whether the navaid is in service (undefined: unknown)
  */
-in_service?: boolean, };
+in_service?: boolean,
+/**
+ * The declination of the station, as published, in degrees (east
+ * positive): the direction of the zero radial of a VOR or a TACAN from
+ * true north. It may differ from the magnetic variation of the place.
+ */
+declination?: number,
+/**
+ * The magnetic variation at the navaid, as published, in degrees (east
+ * positive)
+ */
+magnetic_variation?: number,
+/**
+ * The elevation of the station, in feet
+ */
+elevation?: number,
+/**
+ * The range of the station, in nautical miles (as X-Plane publishes
+ * it)
+ */
+range?: number, };
 
 export type AirwayPointRecord = { code: string, raw_code: string, kind: string, latitude: number, longitude: number, };
 
@@ -214,7 +257,7 @@ sequence: number,
  */
 path_terminator?: string, fix?: string,
 /**
- * `fix`, `navaid` or `airport`
+ * `fix`, `navaid`, `airport` or `runway`
  */
 fix_kind?: string, latitude?: number, longitude?: number, altitude?: Constraint, speed?: Constraint,
 /**
@@ -248,7 +291,16 @@ time?: number,
 /**
  * As published (`or by ATC`)
  */
-remarks?: string, };
+remarks?: string,
+/**
+ * The recommended navaid (ARINC 424), and the bearing (`theta`,
+ * degrees) and the distance (`rho`, NM) of the fix from it
+ */
+navaid?: string, theta?: number, rho?: number,
+/**
+ * The vertical angle (degrees, negative when descending)
+ */
+vertical_angle?: number, };
 
 /**
  * A procedure (SID or STAR), or one of its variants: for runways, and the
@@ -256,7 +308,7 @@ remarks?: string, };
  */
 export type ProcedureRecord = {
 /**
- * `SID` or `STAR`
+ * `SID`, `STAR` or `APPROACH`
  */
 kind: string,
 /**
