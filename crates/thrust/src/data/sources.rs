@@ -333,9 +333,27 @@ pub fn cifp_file(path: &Path, when: Option<DateTime<Utc>>) -> Option<SelectedSou
     })
 }
 
+/// The cycle in the name of X-Plane data: `1901`, `xplane11_native_1901.zip`,
+/// `xplane12-native-2613-r1.zip` (Navigraph, a revision after the cycle).
+fn xplane_cycle(name: &str) -> Option<String> {
+    let name = name.to_lowercase();
+    let mut stem = name.strip_suffix(".zip").unwrap_or(&name);
+    // the revision: `-r1`, `_r2`
+    if let Some(i) = stem.rfind(['-', '_']) {
+        let revision = &stem[i + 1..];
+        if revision.len() > 1 && revision.starts_with('r') && revision[1..].chars().all(|c| c.is_ascii_digit()) {
+            stem = &stem[..i];
+        }
+    }
+    let cycle = stem.rsplit(['-', '_']).next()?;
+    let valid = cycle.len() == 4 && cycle.chars().all(|c| c.is_ascii_digit());
+    valid.then(|| cycle.to_string())
+}
+
 /// The navigation data of X-Plane in effect at a date: `path` itself (a
 /// folder with `earth_fix.dat`… or a zip archive), or in a folder of them
-/// named after their cycle (`xplane11_native_1901.zip`, `1901`), the one in
+/// named after their cycle (`xplane11_native_1901.zip`,
+/// `xplane12-native-2613-r1.zip`, `1901`), the one in
 /// effect at `when` as [`select`] does.
 pub fn xplane_data(path: &Path, when: Option<DateTime<Utc>>) -> Option<SelectedSource> {
     let source = |path: PathBuf, airac: Option<String>, exact: bool| SelectedSource {
@@ -345,14 +363,7 @@ pub fn xplane_data(path: &Path, when: Option<DateTime<Utc>>) -> Option<SelectedS
         airac,
         exact,
     };
-    // the cycle in a name: `1901`, `…_1901.zip`
-    let cycle_of = |path: &Path| -> Option<String> {
-        let name = path.file_name()?.to_string_lossy().to_lowercase();
-        let stem = name.strip_suffix(".zip").unwrap_or(&name);
-        let cycle = stem.rsplit('_').next()?;
-        let valid = cycle.len() == 4 && cycle.chars().all(|c| c.is_ascii_digit());
-        valid.then(|| cycle.to_string())
-    };
+    let cycle_of = |path: &Path| xplane_cycle(&path.file_name()?.to_string_lossy());
     let is_data = |path: &Path| {
         path.is_file()
             || path.join(crate::data::xplane::FIX_FILE).exists()
@@ -1050,6 +1061,16 @@ impl AiracSources {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn xplane_cycles_in_names() {
+        use super::xplane_cycle;
+        assert_eq!(xplane_cycle("xplane11_native_1901.zip").as_deref(), Some("1901"));
+        assert_eq!(xplane_cycle("xplane12-native-2613-r1.zip").as_deref(), Some("2613"));
+        assert_eq!(xplane_cycle("XPLANE12-NATIVE-2613-R2.ZIP").as_deref(), Some("2613"));
+        assert_eq!(xplane_cycle("1901").as_deref(), Some("1901"));
+        assert_eq!(xplane_cycle("navdata.zip"), None);
+    }
+
     use super::*;
     use chrono::TimeZone;
 
