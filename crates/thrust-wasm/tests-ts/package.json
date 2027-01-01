@@ -14,7 +14,7 @@
     "@types/node": "^26.6.12",
     "eslint": "^10.16.0",
     "globals": "^17.14.0",
-    "tsx": "^4.23.15",
+    "tsx": "^4.23.18",
     "typescript": "^6.0.3",
     "typescript-eslint": "^8.79.0"
   }
